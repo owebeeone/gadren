@@ -7,7 +7,7 @@ is doing. Its first tool is a read-only Task Manager. A user should be able
 to investigate high CPU or memory use on the current machine, then use the
 same view to inspect another machine over SSH.
 
-## First release scope
+## Product requirements
 
 | ID | User requirement |
 | --- | --- |
@@ -17,10 +17,12 @@ same view to inspect another machine over SSH.
 | G4 | Show a live process list with process names, IDs, CPU usage and memory use, plus machine-wide CPU and memory. Refresh as processes appear and exit. |
 | G5 | Use a performant, native-backed, cross-platform collector. Sampling and transport must allow the desktop to remain interactive. |
 | G6 | Let the user select a local source or a remote machine with Gadren already installed. Launch the headless collector through SSH and stream snapshots using TAUT. Present both sources through the same Task Manager. |
+| G7 | Use Gyldan as Gadren’s database backend. Stored application data, including any future recorded samples, belongs in Gyldan. |
 
-Process control, automatic remote installation, recording and additional tools
-are outside this first slice. The current work covers local repository setup
-and requirements review. It does not include publication or deployment.
+**First slice.** Start with the live Task Manager. Gyldan is the selected
+database. Recording, a shared timeline, process control, automatic remote
+installation and additional tools are outside the first slice. This handoff
+covers the local repository and requirements, with no publication or deployment.
 
 ## Proposed acceptance checks
 
@@ -34,6 +36,7 @@ completed functionality.
 | G4 | Start and exit a known workload. Compare several refreshes with OS tools. Include inaccessible processes and reused PIDs. | Rows appear and disappear. Unknown values are distinguishable from zero. A reused PID gets a fresh CPU baseline. |
 | G5 | Measure sampling time, collector CPU, memory and UI response at representative process counts on each target OS. | The chosen refresh interval is sustainable. A slow viewer does not build an unbounded queue. Agree on budgets before judging performance. |
 | G6 | Use a local SSH stand-in to launch the installed headless command and pass multiple real TAUT frames into the desktop. Then interrupt the stream or send a truncated frame. | The view identifies the source, updates repeatedly and marks failures. It never silently switches to local data. Verify real SSH separately on an authorized host. |
+| G7 | When persistence is introduced, write a known record, close Gadren and reopen the same Gyldan store. | Gadren retrieves the record through its Gyldan backend. Test expiry and space recovery separately. |
 
 ## Implementation choices under review
 
@@ -58,17 +61,18 @@ completed functionality.
 3. How should users select SSH hosts and recover from disconnects? How should
    mismatched collector and viewer versions be reported?
 
-## History proposal for a later release
+## Recorded history and retention in Gyldan
 
 A shared timeline could let a user select a time range once and compare
 recorded CPU, memory, process and other tool data from the same machine.
-Gyldan is a candidate for this history. Live Task Manager must work without it.
+This timeline is a future idea. The following proposal explores how Gyldan
+could implement retention if recording is added.
 
 **Retention goal.** Keep roughly a day of data and discard data that is two
 days old. Explore dropping a copy-on-write handle for each expired time bucket
 instead of deleting samples individually. The exact cutoff remains open.
 
-Create sibling buckets from a common parent containing just the schema. Each
+**Proposed layout.** Create sibling buckets from a common parent containing just the schema. Each
 bucket starts from the same baseline. Creating today from yesterday could
 carry yesterday's samples into today's retained state.
 
@@ -90,7 +94,7 @@ Gyldan Shared requirement SHR-72 in the `gyldan-shared` member's
 not establish durable deletion of a bucket or reclamation of its journal.
 The limitation matters for a disk budget and does not block live viewing.
 
-### Questions to validate before adopting Gyldan
+### Open questions about retention
 
 - Does a supported operation remove a child durably? What survives a restart,
   replay, a reader holding a snapshot or another reference to shared pages?

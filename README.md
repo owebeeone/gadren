@@ -1,6 +1,9 @@
 # Gadren
 
-Start with the [draft requirements](dev-docs/REQUIREMENTS.md).
+**Requirements draft completed on 16 December 2026 and ready for review.**
+[Read the Gadren requirements](dev-docs/REQUIREMENTS.md) for the first Task
+Manager scope, the Gyldan database decision and open retention questions.
+Application development is paused for review.
 
 This repository contains an early Python scaffold. The desktop and Gryth
 plugin entry points reference a module that has yet to be implemented.
