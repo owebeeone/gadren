@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gadren"
+version = "0.1.0"
+description = "A Gryth task manager and headless TAUT process collector"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "psutil>=7.2,<8",
+  "taut-proto>=0.12.1,<0.13",
+  "taut-shape>=0.12,<0.13",
+]
+
+[project.optional-dependencies]
+desktop = ["pyrolyze-gryth[qt6]>=0.1,<0.2"]
+tk = ["pyrolyze-gryth[tk]>=0.1,<0.2"]
+appkit = ["pyrolyze-gryth[appkit]>=0.1,<0.2; sys_platform == 'darwin'"]
+test = ["pytest>=8"]
+
+[project.scripts]
+gadren = "gadren.cli:main"
+
+[project.entry-points."gryth.plugins"]
+tasks = "gadren.desktop:plugin"
