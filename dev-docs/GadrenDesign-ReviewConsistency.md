@@ -43,4 +43,4 @@ Sections 1–5 and phases 1–8 otherwise trace G1–G14. Shared SHR-20–21, 50
 
 ## 3. Risks and next action
 
-Physical reclamation and performance remain unverified. Correct P2-1 and return the revised tuple for focused review.
+Physical reclamation and performance remain unverified. Correct the temporary-row lifecycle and replay P2-1 against the revised text.
