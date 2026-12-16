@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from gryth_pyrolyze.appearance import Appearance, Theme
     from pyrolyze.desktop import PanelItem as Item
 
-    from .surface import TaskMount
+    from .actions import Page
 
 
 def _slider_style(theme: Theme, zoom: float) -> str:
@@ -46,9 +46,7 @@ def _step_style(theme: Theme, diameter: int) -> str:
 
 
 @pyrolyze
-def StepButton(
-    owner: TaskMount, item: Item, label: str, diameter: int, style: str
-) -> None:
+def StepButton(owner: Page, item: Item, label: str, diameter: int, style: str) -> None:
     Q.CQPushButton(
         item.label,
         objectName=item.id,
@@ -66,7 +64,7 @@ def StepButton(
 
 @pyrolyze
 def HistoryRow(
-    owner: TaskMount,
+    owner: Page,
     earlier: Item,
     slider: Item,
     later: Item,
@@ -133,7 +131,7 @@ def HistoryLabel(item: Item, theme: Theme, font: int) -> None:
 
 
 @pyrolyze
-def HistoryHeader(owner: TaskMount, items: dict[str, Item]) -> None:
+def HistoryHeader(owner: Page, items: dict[str, Item]) -> None:
     current = use_grip(owner.tab.keys.APPEARANCE)
     appearance = cast("Appearance", current)
     theme = appearance.palette

@@ -1,7 +1,7 @@
 """Task panel entry points shared by the desktop and test harness."""
 
-from .graph_controls import _graph_link, _metric_items, _open_sample, _series
-from .graph_panel import graph_form
+from .graph_controls import _graph_link, _open_sample, _series
+from .graph_data import graph_data
 from .panel_state import (
     CORES,
     CPU,
@@ -37,11 +37,10 @@ __all__ = [
     "_count",
     "_graph_link",
     "_header",
-    "_metric_items",
     "_open_sample",
     "_series",
     "_state",
-    "graph_form",
+    "graph_data",
     "host_label",
     "inspect_link",
     "inspector_form",

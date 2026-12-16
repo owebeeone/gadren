@@ -143,7 +143,7 @@ def exercise(root: Path) -> None:
         CPU,
         MEMORY,
         _state,
-        graph_form,
+        graph_data,
         inspector_form,
         process_form,
     )
@@ -161,11 +161,12 @@ def exercise(root: Path) -> None:
         with mounted(root, local.name) as (desk, native, source):
             next(i for i in desk.host.menu() if i.label == "Machines").action()
             desk.host.module.run(native, desk.host, 0.9)
-            page = next(
-                v
-                for v in desk.host.views.values()
-                if "add-machine" in getattr(v, "items", {})
-            )
+            from PySide6.QtWidgets import QPushButton
+            from qt_page import Page
+
+            from gadren.graph_controls import _open_sample
+
+            page = Page(list(desk.sessions.values())[-1])
 
             def pump() -> None:
                 desk.host.tick()
@@ -173,21 +174,30 @@ def exercise(root: Path) -> None:
 
                 QApplication.processEvents()
 
-            page.invoke("add-machine")
+            page.click("add-machine")
             pump()
-            assert page.items["metrics-only"].value
-            page.invoke("metrics-only")
+            assert "On" in page.control("metrics-only").text()
+            page.click("metrics-only")
             pump()
-            assert not page.items["metrics-only"].value
-            page.invoke("metrics-only")
+            assert not "On" in page.control("metrics-only").text()
+            page.click("metrics-only")
             pump()
-            page.invoke("host", "test.invalid")
-            page.invoke("save")
+            page.type_text("host", "test.invalid")
+            page.click("save")
             pump()
             assert len(saved(root)) == 1
-            assert "open-" + older.name not in page.items
-            assert len([i for i in page.items if i.startswith("open-")]) == 2
-            page.invoke("open-" + remote.name)
+            assert not page.has("open-" + older.name)
+            assert (
+                len(
+                    [
+                        i
+                        for i in page.widget.findChildren(QPushButton)
+                        if i.objectName().startswith("open-")
+                    ]
+                )
+                == 2
+            )
+            page.click("open-" + remote.name)
             tab = list(desk.sessions.values())[-1]
             assert tab.params["recording"] == remote.name
             until = time.monotonic() + 4
@@ -261,10 +271,12 @@ def exercise(root: Path) -> None:
                 assert _state(graph).source is _state(tab).source
                 wait_for(
                     lambda: (
-                        "detail-plot" in {i.id for i in graph_form(graph)}  # noqa: B023 - synchronous wait within this iteration
+                        graph_data(graph)[1] is not None  # noqa: B023 - synchronous wait within this iteration
                     )
                 )
-                plot = next(i.value for i in graph_form(graph) if i.id == "detail-plot")
+                data_graph = graph_data(graph)[1]
+                assert data_graph
+                plot = data_graph.series
                 assert isinstance(plot, Series)
                 assert plot.maximum == maximum
                 assert plot.times == (past.view.received,)
@@ -277,9 +289,7 @@ def exercise(root: Path) -> None:
                 assert _state(tab).history is None
                 if plugin == MEMORY:
                     desk.close(tab.id)
-                item = next(i for i in graph_form(graph) if i.id == "detail-plot")
-                assert item.action and isinstance(item.value, Series)
-                item.action(item.value.targets[0])
+                _open_sample(graph, _state(graph).source, plot.targets[0])
                 if plugin == MEMORY:
                     tab = list(desk.sessions.values())[-1]
                     assert tab.tool_id == "gadren.tasks.list"

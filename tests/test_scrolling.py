@@ -11,32 +11,10 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from typing import Any, Protocol
 
-    from gryth_pyrolyze.appearance import Appearance, Theme
-    from pyrolyze.desktop import PanelItem as Item
-    from PySide6.QtWidgets import QSlider, QWidget
+    from PySide6.QtWidgets import QSlider
 
-    from gadren._types import Box
     from gadren.model import Snapshot
-    from gadren.surface import TaskMount
-
-    class PanelSurface(Protocol):
-        """Native pages expose a provider table and heterogeneous controls."""
-
-        t: Theme
-        a: Appearance
-
-        def width(self) -> int: ...
-
-        widget: QWidget
-        mount: TaskMount
-        table: Any
-        controls: dict[str, Any]
-        items: dict[str, Item]
-        _columns: list[Box]
-
-        def invoke(self, key: str, *args: object) -> None: ...
 
 
 def test_continuous_scroll(tmp_path: Path) -> None:
@@ -49,14 +27,16 @@ def test_continuous_scroll(tmp_path: Path) -> None:
 
 
 def exercise(root: Path) -> None:
+    from qt_page import Page
+
     from gadren.chart import Series
     from gadren.desktop import mounted
     from gadren.model import Row, Snapshot, SystemIO, difference
-    from gadren.panel_state import _state
+    from gadren.panel_state import LIST, _state
     from gadren.store import Machine, Recorder, View
 
-    def plotted(panel: PanelSurface, key: str) -> Series:
-        value = panel.items[key].value
+    def plotted(panel: Page, key: str) -> Series:
+        value = panel.control(key).series
         assert isinstance(value, Series)
         return value
 
@@ -110,7 +90,7 @@ def exercise(root: Path) -> None:
             _,
         ):
             desk.host.module.run(native, desk.host, 1.0)
-            page = next(v for v in desk.host.views.values() if v.kind == "page")
+            page = Page(next(iter(desk.sessions.values())))
             table = page.table
 
             def pump() -> None:
@@ -152,26 +132,27 @@ def exercise(root: Path) -> None:
             table.window().show()
             pump()
 
-            def pages() -> list[PanelSurface]:
+            def pages() -> list[Page]:
                 return [
-                    v
-                    for v in desk.host.views.values()
-                    if v.kind == "page" and "sort-name" in v.items
+                    Page(tab)
+                    for tab in desk.sessions.values()
+                    if tab.tool_id == LIST and Page(tab).has("results")
                 ]
 
-            def history(pane: PanelSurface) -> QSlider:
-                parent = pane.widget.parentWidget()
-                assert parent is not None
-                control = parent.findChild(QSlider, "timeline")
-                assert control is not None and "timeline" not in pane.controls
+            def history(pane: Page) -> QSlider:
+                control = pane.widget.findChild(QSlider, "timeline")
+                assert control is not None
                 return control
 
-            def check_bar(page: PanelSurface) -> None:
+            def check_bar(page: Page) -> None:
                 table = page.table
                 bar = table.verticalScrollBar()
                 style = bar.styleSheet()
                 assert bar.width() == 10 and "border-radius:4px" in style
-                assert page.t.border in style and page.t.faint in style
+                assert (
+                    page.table.appearance.palette.border in style
+                    and page.table.appearance.palette.faint in style
+                )
                 assert (
                     table.model().index(0, 0).data(Qt.ItemDataRole.TextAlignmentRole)
                     & Qt.AlignmentFlag.AlignRight
@@ -183,7 +164,10 @@ def exercise(root: Path) -> None:
             wait_for(
                 lambda: (
                     len(pages()) == 2
-                    and all(v.width() > 420 and v.width() < 680 for v in pages())
+                    and all(
+                        v.widget.width() > 420 and v.widget.width() < 680
+                        for v in pages()
+                    )
                 )
             )
             launch("Settings")
@@ -191,7 +175,10 @@ def exercise(root: Path) -> None:
             settings = next(v for v in desk.host.views.values() if "dark" in v.items)
             settings.invoke("dark")
             wait_for(
-                lambda: len(pages()) == 2 and all(v.a.theme == "dark" for v in pages())
+                lambda: (
+                    len(pages()) == 2
+                    and all(v.table.appearance.theme == "dark" for v in pages())
+                )
             )
 
             import json
@@ -214,7 +201,7 @@ def exercise(root: Path) -> None:
             wait_for(lambda: table_size()[1] > initial[1])
             before = history(page).minimumHeight()
             change(zoom=1.5, font_scale=15)
-            wait_for(lambda: all(v.a.zoom == 1.5 for v in pages()))
+            wait_for(lambda: all(v.table.appearance.zoom == 1.5 for v in pages()))
             wait_for(lambda: history(page).minimumHeight() > before)
             assert initial[0] <= table_size()[0] < 29
             change(zoom=1.0, font_scale=10)
@@ -223,13 +210,13 @@ def exercise(root: Path) -> None:
             wait_for(
                 lambda: len(pages()) == 2 and all(v.table is not None for v in pages())
             )
-            page, peer = sorted(pages(), key=lambda v: v.mount.tab.id)
+            page, peer = sorted(pages(), key=lambda v: v.tab.id)
             page.table.window().resize(910, 660)
-            wait_for(lambda: all(410 < v.width() < 460 for v in pages()))
+            wait_for(lambda: all(410 < v.widget.width() < 460 for v in pages()))
             pump()
             for v in pages():
                 t = v.table
-                assert v.t.link in history(v).styleSheet()
+                assert v.table.appearance.palette.link in history(v).styleSheet()
                 assert t.isVisible()
                 assert (
                     t.columnViewportPosition(t.model().columnCount() - 1)
@@ -245,28 +232,26 @@ def exercise(root: Path) -> None:
                 < peer.table.mapToGlobal(QPoint(0, 0)).x()
             )
             for v in pages():
-                assert [k for k in v.items if k.startswith("sort-")][:4] == [
-                    "sort-pid",
-                    "sort-name",
-                    "sort-cpu",
-                    "sort-rss",
-                ]
+                assert v.table.data.fields[:4] == ("pid", "name", "cpu", "rss")
                 assert v.table.data.text(0, 0) == "1000"
                 assert v.table.data.text(0, 1) == "Second1000"
             check_bar(page)
-            narrow = [box[2] for box in page._columns]
+            narrow = [table.columnWidth(i) for i in range(table.model().columnCount())]
             for key, pid in (
                 ("rss", 1944),
                 ("name", 1001),
                 ("pid", 1000),
                 ("cpu", 1000),
             ):
-                page.invoke("sort-" + key)
+                page.sort(key)
                 wait_for(lambda: page.table.data.order[1] == key)  # noqa: B023 - synchronous wait
                 assert page.table.data.rows[0].pid == pid
                 assert peer.table.data.order[1] == "cpu"
             table = page.table
-            assert len(table.data.rows) == 945 and len(page.controls) < 30
+            assert (
+                len(table.data.rows) == 945
+                and len(page.widget.findChildren(QPushButton)) < 30
+            )
             bar = table.verticalScrollBar()
             table.window().show()
             pump()
@@ -298,22 +283,22 @@ def exercise(root: Path) -> None:
             bar.setValue(bar.maximum())
             pump()
             assert table.rowAt(table.viewport().height() - 1) == 950
-            page.invoke("filter", "First")
+            page.type_text("filter", "First")
             wait_for(lambda: len(table.data.rows) == 475)
             assert position() == 0
             assert len(peer.table.data.rows) == 951 and peer.table.data.order[0] == ""
             assert peer.table.verticalScrollBar().value() == 0
-            desk.close(peer.mount.tab.id)
+            desk.close(peer.tab.id)
             wait_for(
                 lambda: (
                     len(desk.workbench.presentation.regions) == 1
-                    and pages()[0].width() > 850
+                    and pages()[0].widget.width() > 850
                 )
             )
             page = pages()[0]
             table = page.table
-            wait_for(lambda: len(page._columns) > len(narrow))
-            wide = [box[2] for box in page._columns]
+            wait_for(lambda: page.table.model().columnCount() > len(narrow))
+            wide = [table.columnWidth(i) for i in range(table.model().columnCount())]
             assert wide[0] == narrow[0] and wide[2] == narrow[2] and wide[1] > wide[0]
 
             def scroll_to(fraction: float) -> None:
@@ -323,17 +308,17 @@ def exercise(root: Path) -> None:
             scroll_to(1)
             assert table.data.fields[:2] == ("pid", "name")
             assert table.data.fields[-1] == "gpu_time_ns"
-            assert "sort-gpu_time_ns" in page.items
-            page.invoke("sort-gpu_time_ns")
+            assert table.horizontalHeader().isVisible()
+            page.sort("gpu_time_ns")
             wait_for(lambda: table.data.order[1] == "gpu_time_ns")
             scroll_to(0)
             assert table.data.fields[2] == "cpu"
             bar = table.verticalScrollBar()
-            page.invoke("sort-pid")
-            page.invoke("sort-pid")
+            page.sort("pid")
+            page.sort("pid")
             wait_for(lambda: table.data.rows[0].pid == 1949)
             table.window().resize(780, 530)
-            wait_for(lambda: page.width() < 820)
+            wait_for(lambda: page.widget.width() < 820)
             pump()
             bar.setSliderPosition(bar.maximum())
             pump()
@@ -401,34 +386,55 @@ def exercise(root: Path) -> None:
             move(0)
             wait_for(lambda: page.table.data.view.sample.seq == 2)
             assert not page.table.data.view.offset
-            cpu = page.controls["cpu-chart"]
-            QTest.mouseClick(cpu, Qt.MouseButton.LeftButton)
-            wait_for(
-                lambda: any(
-                    "detail-plot" in v.controls for v in desk.host.views.values()
+
+            def select_metric(panel: Page, key: str) -> None:
+                selected = _state(panel.tab).metrics
+                panel.click("metrics")
+                pump()
+                popup = QApplication.activePopupWidget()
+                assert isinstance(popup, QMenu)
+                action = next(a for a in popup.actions() if a.objectName() == key)
+                assert action.isCheckable() and action.isChecked() == (key in selected)
+                QTest.mouseClick(
+                    popup,
+                    Qt.MouseButton.LeftButton,
+                    pos=popup.actionGeometry(action).center(),
                 )
-            )
+                assert popup.isVisible()
+                popup.close()
+                wait_for(
+                    lambda: (
+                        (key in dict(plotted(panel, "detail-plot").lines))
+                        != (key in selected)
+                    )
+                )
+
+            cpu = page.control("cpu-chart")
+            QTest.mouseClick(cpu, Qt.MouseButton.LeftButton)
             graph = list(desk.sessions.values())[-1]
             assert graph.title == "System CPU"
-            detail = next(
-                v for v in desk.host.views.values() if "detail-plot" in v.controls
-            )
-            assert detail.items["menu"].label.startswith("1 minute")
-            options: list[str] = []
-
-            def pick(items: list[Item]) -> None:
-                options.extend(i.label for i in items)
-                assert items[1].action is not None
-                items[1].action()
-
-            detail.menu = pick
-            detail.invoke("menu")
-            assert options == ["1 minute", "10 minutes", "1 hour", "All"]
-            wait_for(lambda: detail.items["menu"].label.startswith("10 minutes"))
-            wait_for(lambda: len(detail.items["detail-plot"].value.times) == 3)
-            draw = detail.controls["detail-plot"]
+            detail = Page(graph)
+            wait_for(lambda: detail.has("detail-plot"))
+            assert tuple(dict(plotted(detail, "detail-plot").lines)) == ("cpu",)
+            assert len(detail.control("metrics").actions()) == 8
+            menu = detail.control("menu")
+            assert [menu.itemText(i) for i in range(menu.count())] == [
+                "1 minute",
+                "10 minutes",
+                "1 hour",
+                "All",
+            ]
+            assert menu.currentIndex() == 0
+            QTest.keyClick(menu, Qt.Key.Key_Down)
+            wait_for(lambda: _state(graph).window == 600 and menu.currentIndex() == 1)
+            wait_for(lambda: len(plotted(detail, "detail-plot").times) == 3)
+            draw = detail.control("detail-plot")
             tabs = len(desk.sessions)
-            point = QPoint(round(draw.hover_filter.area.left), 50)
+            select_metric(detail, "rss")
+            assert tuple(dict(plotted(detail, "detail-plot").lines)) == ("cpu", "rss")
+            assert menu.currentIndex() == 1
+            hit = draw.hover_filter.area.areas[0][0]
+            point = QPoint(round(hit.left), round((hit.top + hit.bottom) / 2))
             QTest.mouseMove(draw, point)
             pump()
             assert "13%" in draw.hover_filter.tip.text()
@@ -438,26 +444,33 @@ def exercise(root: Path) -> None:
             assert not desk.errors
             desk.close(graph.id)
             wait_for(lambda: len(desk.sessions) == 1)
+            page.click("mem-chart")
+            memory = Page(list(desk.sessions.values())[-1])
+            wait_for(lambda: memory.has("detail-plot"))
+            assert tuple(dict(plotted(memory, "detail-plot").lines)) == ("rss",)
+            assert memory.control("menu").currentIndex() == 0
+            assert len(memory.control("metrics").actions()) == 8
+            select_metric(memory, "cpu")
+            assert tuple(dict(plotted(memory, "detail-plot").lines)) == ("rss", "cpu")
+            desk.close(memory.tab.id)
+            wait_for(lambda: len(desk.sessions) == 1)
             launch("CPU Cores")
+            cores = Page(list(desk.sessions.values())[-1])
+            assert cores.tab.title == "CPU Cores"
             wait_for(
-                lambda: any(
-                    "detail-plot" in v.controls and v.mount.tab.title == "CPU Cores"
-                    for v in desk.host.views.values()
+                lambda: (
+                    cores.has("detail-plot")
+                    and bool(plotted(cores, "detail-plot").cores)
+                    and all(plotted(cores, "detail-plot").cores)
                 )
             )
-            cores = next(
-                v
-                for v in desk.host.views.values()
-                if "detail-plot" in v.controls and v.mount.tab.title == "CPU Cores"
-            )
-            wait_for(lambda: all(cores.items["detail-plot"].value.cores))
-            # A shell-only revision must not rebuild the tab's form.
-            frame = cores.mount.rows
-            assert frame
+            assert not cores.has("metrics")
+            grid = cores.control("detail-plot")
+            # A shell update must keep the chart and its current data.
+            frame = grid.series
             desk.changed()
             pump()
-            assert cores.mount.rows is frame
-            grid = cores.controls["detail-plot"]
+            assert cores.control("detail-plot") is grid and grid.series is frame
             area = grid.hover_filter.area
             assert len(area.tiles) == 12
             tile = area.tiles[1]
@@ -468,25 +481,22 @@ def exercise(root: Path) -> None:
             assert len(desk.sessions) == 2 and not desk.errors
 
             # An inspector opened from a second list must return to that list.
-            desk.close(cores.mount.tab.id)
+            desk.close(cores.tab.id)
             launch("Process List")
             wait_for(lambda: len(pages()) == 2 and all(p.table.data for p in pages()))
-            origin = next(p for p in pages() if p.mount.tab is not page.mount.tab)
+            origin = next(p for p in pages() if p.tab is not page.tab)
             index = next(
                 i for i, row in enumerate(origin.table.data.rows) if row.pid == 1000
             )
             origin.table.open_row(index)
             inspector = list(desk.sessions.values())[-1]
-            assert inspector.params["origin"] == origin.mount.tab.id
+            assert inspector.params["origin"] == origin.tab.id
 
             def click_usage(key: str, seq: int) -> None:
                 desk.workbench.select(inspector.id)
-                wait_for(
-                    lambda: any(key in v.controls for v in desk.host.views.values())
-                )
-                panel = next(v for v in desk.host.views.values() if key in v.controls)
-                wait_for(lambda: len(panel.items[key].value.times) == 3)
-                widget = panel.controls[key]
+                panel = Page(inspector)
+                wait_for(lambda: panel.has(key) and len(plotted(panel, key).times) == 3)
+                widget = panel.control(key)
                 area = widget.hover_filter.area
                 times = area.series.times
                 fraction = (times[seq] - times[0]) / (times[-1] - times[0])
@@ -501,83 +511,73 @@ def exercise(root: Path) -> None:
             click_usage("process-cpu", 0)
             click_usage("process-rss", 1)
             desk.workbench.select(inspector.id)
-            wait_for(
-                lambda: any(
-                    "open-metrics" in v.controls for v in desk.host.views.values()
-                )
-            )
-            info = next(
-                v for v in desk.host.views.values() if "open-metrics" in v.controls
-            )
-            info.invoke("open-metrics")
-
-            def graph_pages() -> list[PanelSurface]:
-                return [v for v in desk.host.views.values() if "metrics" in v.controls]
-
+            info = Page(inspector)
+            wait_for(lambda: info.has("open-metrics"))
+            preview_range = info.control("menu")
+            assert [
+                preview_range.itemText(i) for i in range(preview_range.count())
+            ] == [
+                "1 minute",
+                "10 minutes",
+                "1 hour",
+                "All",
+            ]
+            assert preview_range.currentIndex() == 0
+            QTest.keyClick(preview_range, Qt.Key.Key_Down)
+            wait_for(lambda: _state(info.tab).window == 600)
+            info.click("open-metrics")
+            chart = Page(list(desk.sessions.values())[-1])
             wait_for(
                 lambda: (
-                    graph_pages()
-                    and len(plotted(graph_pages()[0], "detail-plot").times) == 3
+                    chart.has("metrics")
+                    and len(plotted(chart, "detail-plot").times) == 3
                 )
             )
-            chart = graph_pages()[0]
-
-            def metric_choice(
-                panel: PanelSurface,
-            ) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
-                value = panel.items["metrics"].value
-                assert isinstance(value, tuple) and len(value) == 2
-                return value
-
-            def select_metric(panel: PanelSurface, key: str) -> None:
-                selected, options = metric_choice(panel)
-                i = [field for field, _ in options].index(key)
-
-                def pick_metric() -> None:
-                    popup = QApplication.activePopupWidget()
-                    assert isinstance(popup, QMenu)
-                    action = popup.actions()[i]
-                    assert action.isCheckable() and action.isChecked() == (
-                        key in selected
-                    )
-                    QTest.mouseClick(
-                        popup,
-                        Qt.MouseButton.LeftButton,
-                        Qt.KeyboardModifier.NoModifier,
-                        popup.actionGeometry(action).center(),
-                    )
-                    popup.close()
-
-                QTimer.singleShot(60, pick_metric)
-                panel.invoke("metrics")
-                wait_for(lambda: (key in metric_choice(panel)[0]) != (key in selected))
+            detail_range = chart.control("menu")
+            assert detail_range.currentIndex() == 1
+            QTest.keyClick(detail_range, Qt.Key.Key_End)
+            wait_for(lambda: _state(chart.tab).window == 0)
+            assert _state(info.tab).window == 600
 
             for key in ("disk_read_bytes", "disk_written_bytes"):
                 select_metric(chart, key)
             lines = dict(plotted(chart, "detail-plot").lines)
             assert lines["disk_read_bytes"].values == (None, 1024, 1024)
             assert lines["disk_written_bytes"].values == (None, 2048, 2048)
-            widget = chart.controls["detail-plot"]
+            widget = chart.control("detail-plot")
             area = widget.hover_filter.area
             assert len(area.areas) == 3
             hit = area.areas[0][0]
             assert area.target(hit.left, hit.top) == lines["cpu"].targets[0]
             assert "Disk read" in area.hover(hit.right, hit.top)
-            chart.invoke("detail-plot", area.target(hit.left, hit.top))
+            QTest.mouseClick(
+                widget,
+                Qt.MouseButton.LeftButton,
+                pos=QPoint(round(hit.left), round(hit.top)),
+            )
             wait_for(lambda: origin.table.data.view.sample.seq == 0)
-            desk.close(chart.mount.tab.id)
+            desk.close(chart.tab.id)
             launch("Graph")
+            system = Page(list(desk.sessions.values())[-1])
             wait_for(
-                lambda: any(
-                    "metrics" in v.controls and "menu" in v.controls
-                    for v in desk.host.views.values()
+                lambda: (
+                    system.has("metrics")
+                    and system.has("menu")
+                    and system.has("detail-plot")
                 )
             )
-            system = next(v for v in graph_pages() if "menu" in v.controls)
             assert len(plotted(system, "detail-plot").lines) == 2
-            assert not any(key.startswith("line-") for key in system.controls)
+            assert not system.has("line-cpu")
             select_metric(system, "rss")
             wait_for(lambda: len(plotted(system, "detail-plot").lines) == 1)
+            # Pyrolyze owns the checks and prevents unchecking the last line.
+            actions = {
+                action.objectName(): action
+                for action in system.control("metrics").actions()
+            }
+            assert len(actions) == 8
+            assert actions["cpu"].isChecked() and not actions["cpu"].isEnabled()
+            assert not actions["rss"].isChecked() and actions["rss"].isEnabled()
             select_metric(system, "network_bytes_sent")
             select_metric(system, "disk_read_bytes")
             wait_for(lambda: not plotted(system, "detail-plot").progress)
@@ -588,7 +588,7 @@ def exercise(root: Path) -> None:
             # A live tick during a drag must preserve both the thumb and its
             # reference sample. On release the distance catches up to live.
             slider = history(system)
-            state = _state(system.mount.tab)
+            state = _state(system.tab)
             wait_for(lambda: slider.minimum() == -2 and slider.value() == 0)
             track_width = slider.width()
             option = QStyleOptionSlider()

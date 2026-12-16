@@ -32,3 +32,32 @@ def test_grid_adapts_to_recorded_machine_and_pane(count: int, wide: int) -> None
         assert "No recorded sample" in areas.hover(last.right, last.top)
         assert areas.target(last.right, last.top) is None
         assert areas.target(areas.total.right, areas.total.top) == series.targets[-1]
+
+
+@pytest.mark.parametrize("limit", [None, 100.0])
+def test_trace_never_joins_recording_gaps_to_canvas_origin(limit: float | None) -> None:
+    from PySide6.QtGui import QColor, QImage, QPainter
+
+    from gadren.chart import PlotArea
+    from gadren.qt_chart import _trace
+
+    image = QImage(120, 100, QImage.Format.Format_ARGB32)
+    image.fill(0)
+    series = Series((0, 1, 2, 3, 4, 5), (50, 50, 50, 50, None, None), 100, "%", (2,))
+    area = PlotArea(series, 40, 110, 40, 80)
+    with QPainter(image) as painter:
+        _trace(
+            painter,
+            area,
+            series.values,
+            (0, 0.2, 0.6, 0.8, 0.9, 1),
+            {2},
+            QColor("red"),
+            2,
+            2,
+            limit=limit,
+        )
+    assert image.pixelColor(47, 60).alpha()
+    assert image.pixelColor(89, 60).alpha()
+    assert all(not image.pixel(x, y) for x in range(120) for y in range(40))
+    assert all(not image.pixel(68, y) for y in range(40, 90))

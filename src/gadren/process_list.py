@@ -91,20 +91,6 @@ def process_form(tab: Binding) -> list[Item]:
             ),
         ]
     )
-    for k, title in COLUMNS.items():
-        w = {"name": 2.5, "cpu": 1.17, "rss": 1.52}.get(k, 1)
-        arrow = (" ↓" if s.reverse else " ↑") if s.sort == k else ""
-        items.append(
-            Item(
-                "sort-" + k,
-                "choice",
-                title + arrow,
-                lambda k=k: s.choose(k),
-                s.sort == k,
-                row="sort",
-                weight=w,
-            )
-        )
     if not rows:
         items.append(Item("empty", "hint", "No matching processes"))
     return items

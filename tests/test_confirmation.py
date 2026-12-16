@@ -44,22 +44,20 @@ def exercise(root: Path) -> None:
         with mounted(root, rec.name) as (desk, native, _):
             desk.open(panels.inspect_link(row, View(Machine(), "recording", sample)))
             desk.host.module.run(native, desk.host, 0.9)
-            page = next(
-                v
-                for v in desk.host.views.values()
-                if "force" in getattr(v, "items", {})
-            )
-            tab = page.mount.tab
+            from qt_page import Page
+
+            tab = list(desk.sessions.values())[-1]
+            page = Page(tab)
             assert tab.title == row.name and tab.tool.label == "Process Inspector"
             for key, tooltip in (("process-cpu", "133%"), ("process-rss", "3.0 MiB")):
-                widget = page.controls[key]
+                widget = page.control(key)
                 area = widget.hover_filter.area
                 assert area.hover(area.right, area.top).startswith(tooltip + "  ·  ")
             assert not desk.errors
-            buttons = {key: page.controls[key] for key in ("grace", "force")}
+            buttons = {key: page.control(key) for key in ("grace", "force")}
             for key, label in (("grace", "Request exit"), ("force", "Force terminate")):
                 if key == "grace" and sys.platform == "win32":
-                    assert not page.items[key].enabled
+                    assert not page.control(key).isEnabled()
                     continue
                 for response in ("Cancel", "close", label):
                     before = len(calls)
@@ -71,8 +69,8 @@ def exercise(root: Path) -> None:
                     assert row.name in question and str(row.pid) in question
                     assert default == "Cancel"
                     desk.host.tick()
-                    assert all(page.controls[k] is b for k, b in buttons.items())
-                    assert not {"cancel", "force-now"}.intersection(page.items)
+                    assert all(page.control(k) is b for k, b in buttons.items())
+                    assert not page.has("cancel") and not page.has("force-now")
                     expected = [
                         (
                             row.pid,

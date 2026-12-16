@@ -239,21 +239,39 @@ class Timeline:
             self.skipped, self.ready = skipped, True
         self.refresh()
 
+    def _range(self, end: Point, seconds: int) -> list[Point]:
+        """Slice retained history by elapsed time while holding the timeline lock."""
+        start = bisect_left(self.points, (end[0] - seconds,)) if seconds else 0
+        points = self.points[start : bisect_right(self.points, end)]
+        if self.ages:
+            now = time.time()
+            points = [
+                p
+                for p in points
+                if p[1] not in self.ages or p[0] + self.ages[p[1]] > now
+            ]
+        return points
+
+    def process_points(self, view: View, seconds: int) -> list[Point]:
+        end = position(view)
+        with self.lock:
+            if self.ready:
+                points = self._range(end, seconds)
+                return points if points and points[-1] == end else [end]
+        # Until indexing completes, retain the local preview ending at the slider.
+        return [
+            (stamp, view.recording, version)
+            for version, stamp, *_ in view.trend
+            if not seconds or stamp >= end[0] - seconds
+        ] or [end]
+
     def window(
         self, view: View, seconds: int, *, cores: bool = False, io: bool = False
     ) -> tuple[Sequence[tuple[Point, SystemValues]], str, tuple[int, int] | None]:
         """Return time-ordered observations ending at the graph slider position."""
         end = position(view)
         with self.lock:
-            start = bisect_left(self.points, (end[0] - seconds,)) if seconds else 0
-            points = self.points[start : bisect_right(self.points, end)]
-            if self.ages:
-                now = time.time()
-                points = [
-                    p
-                    for p in points
-                    if p[1] not in self.ages or p[0] + self.ages[p[1]] > now
-                ]
+            points = self._range(end, seconds)
             if not points or points[-1] != end:
                 return (
                     (),
@@ -356,6 +374,11 @@ class Timeline:
         with self.lock:
             index = bisect_right(self.points, tip) - 1 - back
             return self.points[index] if index >= 0 else None
+
+    def recent_views(self) -> dict[Point, View]:
+        """Copy only the bounded cache of view references under one lock."""
+        with self.lock:
+            return dict(self.recent)
 
     def cached(self, point: Point) -> View | None:
         with self.lock:

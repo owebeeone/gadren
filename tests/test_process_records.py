@@ -457,3 +457,76 @@ def test_reparenting_and_group_changes_are_metadata(tmp_path: Path) -> None:
         assert not {"ppid", "pgid"}.intersection(metrics["properties"])
         assert process["properties"]["ppid"] == 1
         assert process["properties"]["pgid"] == 15
+
+
+def test_process_windows_use_elapsed_time_across_recordings(tmp_path: Path) -> None:
+    from queue import Queue
+    from threading import Event
+
+    from gadren.live import Live
+    from gadren.process_chart import ProcessTrend
+    from gadren.timeline import HistoryWorker
+
+    def record(boot: str, stamps: list[float]) -> str:
+        with Recorder(tmp_path, Machine(metrics_only=True)) as writer:
+            previous = None
+            for seq, stamp in enumerate(stamps):
+                item = Row(
+                    9, 42, "worker", cpu=seq, rss=100 + seq, disk_read_bytes=200 * seq
+                )
+                current = Snapshot(
+                    "epoch", seq, (seq + 1) * 10**9, 0, 100, 50, {9: item}
+                )
+                writer.append(difference(previous, current), boot, stamp)
+                previous = current
+            return writer.name
+
+    record("previous-boot", [5, 10])
+    old = record("boot", [100, 400, 999])
+    # More than sixty samples fit in one minute. Include exact time boundaries.
+    recent = [4000 - i * 0.5 for i in range(120, -1, -1)]
+    name = record("boot", [1000, 3399, 3400] + recent)
+    live = Live(tmp_path, name)
+    live.timeline._load("", Event())
+    callbacks: Queue[tuple[Callable[[Future[Usage]], None], Future[Usage]]] = Queue()
+    worker = HistoryWorker(live, lambda _: None)
+    trend = ProcessTrend(
+        worker, lambda f: lambda result: callbacks.put((f, result)), lambda: None
+    )
+
+    def lines(view: View, seconds: int) -> dict[str, Series]:
+        assert view.sample is not None
+        for _ in range(10):
+            result = trend.series(
+                view, view.sample.rows[9], False, seconds=seconds, expanded=True
+            )
+            if not trend.pending:
+                assert not trend.failed and not trend.progress
+                return result
+            assert trend.progress
+            fn, future = callbacks.get(timeout=8)
+            fn(future)
+        raise AssertionError("backfill did not finish")
+
+    try:
+        with Reader(tmp_path, name, charts=True) as reader:
+            view = reader.read()
+            assert lines(view, 60)["cpu"].times == tuple(recent)
+            assert lines(view, 600)["rss"].times == (3400, *recent)
+            assert lines(view, 3600)["cpu"].times == (
+                400,
+                999,
+                1000,
+                3399,
+                3400,
+                *recent,
+            )
+            full = lines(view, 0)
+            assert full["cpu"].times == (100, 400, 999, 1000, 3399, 3400, *recent)
+            assert full["rss"].cuts == (3,)
+            assert [p[1] for p in full["cpu"].targets[:4]] == [old, old, old, name]
+            assert full["disk_read_bytes"].values[:5] == (None, 200, 200, None, 200)
+            assert lines(reader.read(offset=1), 60)["cpu"].times == tuple(recent[:-1])
+    finally:
+        trend.cancel()
+        worker.close()

@@ -21,7 +21,7 @@ from pyrolyze.magic_tabs import PaneGroup
 
 from .live import Live
 from .machines import MACHINES, MachinePanel, Sources
-from .panel_state import CORES, CPU, GRAPH, INSPECT, LIST, MEMORY, State
+from .panel_state import CORES, CPU, GRAPH, INSPECT, LIST, MEMORY, WINDOWS, State
 from .process_chart import ProcessTrend
 from .store import default_store, sessions
 from .timeline import HistoryWorker
@@ -43,14 +43,20 @@ type PluginFactory = Callable[[Keys], Plugin]
 
 
 def _taps(
-    source: Live | Sources, seed: Seed, *, system_only: bool = False
+    source: Live | Sources,
+    seed: Seed,
+    *,
+    system_only: bool = False,
+    initial_metric: str | None = None,
 ) -> tuple[Tap, ...]:
     name = seed.params.get("recording")
     if isinstance(source, Sources):
         source = source.resolve(name)
     elif name and name != source.name:
         raise ValueError("Unknown recording.")
-    state = State(source)
+    state = State(source, window=seed.params.get("seconds", 60))
+    if initial_metric is not None:
+        state.metrics = (initial_metric,)
     frame = atom(seed.keys.key("gadren.frame"), initial=0)
     pending: list[LiveUpdate] = []
     lock = threading.Lock()
@@ -151,7 +157,14 @@ def graph(keys: Keys, *, source: Live | Sources | None = None) -> Plugin:
     tool = Tool(
         "Graph",
         views={"qt6": SystemGraph},
-        link_fields=_process_fields(keys),
+        link_fields=(
+            *_process_fields(keys),
+            LinkField(
+                "seconds",
+                keys.key("gadren.seconds"),
+                lambda value: type(value) is int and value in WINDOWS,
+            ),
+        ),
         tab_taps=taps,
     )
     return Plugin(keys.plugin(GRAPH), tools={GRAPH: tool})
@@ -184,7 +197,12 @@ def _system_graph(
         label,
         views={"qt6": SystemGraph},
         link_fields=fields,
-        tab_taps=partial(_taps, source or _default(), system_only=True),
+        tab_taps=partial(
+            _taps,
+            source or _default(),
+            system_only=True,
+            initial_metric={CPU: "cpu", MEMORY: "rss"}.get(metric),
+        ),
     )
     return Plugin(keys.plugin(metric), tools={metric: tool})
 

@@ -38,24 +38,39 @@ def exercise(root: Path) -> None:
             )
             desk.host.module.run(native, desk.host, 2.3)
             assert not desk.errors, desk.errors
-            page = next(v for v in desk.host.views.values() if v.kind == "page")
-            assert not {"pages", "backpage", "more"}.intersection(page.items)
-            assert (
-                len(page.table.data.rows) == len(page.table.data.view.sample.rows) > 11
+            from PySide6.QtCore import Qt
+            from PySide6.QtWidgets import QWidget
+
+            from gadren.actions import page_widget
+            from gadren.qt_table import ProcessTable
+
+            page = page_widget(next(iter(desk.sessions.values())))
+            assert page is not None, desk.errors
+            assert all(
+                not page.findChild(QWidget, name)
+                for name in ("pages", "backpage", "more")
             )
-            for key in ("sort-name", "sort-pid", "sort-cpu", "sort-rss"):
-                control = page.controls[key]
-                numeric = key != "sort-name"
+            table = page.findChild(ProcessTable)
+            assert table is not None and table.data and table.data.view.sample
+            assert len(table.data.rows) == len(table.data.view.sample.rows) > 11
+            for i, key in enumerate(("pid", "name", "cpu", "rss")):
+                assert table.data.fields[i] == key
+                role = Qt.ItemDataRole.TextAlignmentRole
+                flag = (
+                    Qt.AlignmentFlag.AlignLeft
+                    if key == "name"
+                    else Qt.AlignmentFlag.AlignRight
+                )
                 assert (
-                    "text-align:right" if numeric else "text-align:left"
-                ) in control.styleSheet()
+                    table.model().headerData(i, Qt.Orientation.Horizontal, role) & flag
+                )
             latest = source.latest
             assert (
                 isinstance(latest, View)
                 and latest.sample is not None
                 and latest.sample.seq > 0
             )
-            page.table.open_row(0)
+            table.open_row(0)
             assert len(desk.sessions) == 2 and not desk.errors, desk.errors
             first, second = desk.sessions.values()
             assert second.params["pid"] >= 0

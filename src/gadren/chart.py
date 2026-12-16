@@ -14,10 +14,8 @@ from .appearance import mix
 
 if TYPE_CHECKING:
     from gryth_pyrolyze.appearance import Theme
-    from pyrolyze.desktop import PanelItem as Item
 
-    from ._types import Box, Point
-    from ._ui_types import Surface
+    from ._types import Point
 
 
 def _clock(timestamp: float, fine: bool = False) -> str:
@@ -258,15 +256,3 @@ def plot(
     radius = 7 if detail else 4
     draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=ink)
     return image
-
-
-def put_chart(surface: Surface, item: Item, box: Box) -> None:
-    from .qt_chart import put_plot
-
-    x, y, w, h = box
-    detail = item.id == "detail-plot"
-    if not detail:
-        y -= round(11 * surface.a.zoom)
-        h += round(12 * surface.a.zoom)
-    size = round((24 if detail else 19) * surface.a.zoom * surface.a.font_scale / 10)
-    put_plot(surface, item, (x, y, w, h), max(16, size), detail)

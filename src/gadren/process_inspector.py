@@ -9,11 +9,15 @@ from typing import TYPE_CHECKING
 from gryth import ToolLink
 from pyrolyze.desktop import PanelItem as Item
 
-from .graph_controls import _metric_items, _open_sample
+from .graph_controls import _open_sample
 from .panel_state import GRAPH, LIST, _amount, _count, _header, _state, inspect_link
 
 if TYPE_CHECKING:
     from gryth_pyrolyze.binding import Binding
+
+    from .model import Row
+    from .panel_state import State
+    from .store import View
 
 
 def inspector_form(tab: Binding) -> list[Item]:
@@ -36,56 +40,11 @@ def inspector_form(tab: Binding) -> list[Item]:
                 lambda: tab.desk.open(ToolLink(LIST)),
             ),
         ]
-    birth = tab.params["birth"]
-    r = v.sample.rows.get(pid)
-    if r is None or r.birth != birth:
-        r = v.exits.get(pid)
-    boot = tab.params.get("boot")
-    same_identity = v.sample.epoch == tab.params["epoch"]
-    if birth and boot:
-        # A process can survive a monitor restart. Never cross a machine reboot.
-        same_identity = v.boot == boot
-    if not birth:
-        same_identity = (
-            same_identity
-            and s.history is not None
-            and v.recording == tab.params.get("history_recording", s.source.name)
-            and v.version == tab.params["version"]
-        )
-    if not r or not same_identity or r.birth != birth:
-        s.revealed = None
-        return items + [
-            Item(
-                "absent",
-                "hint",
-                "Process no longer observed in this sample. Move the slider back to inspect its history.",
-            )
-        ]
-    title = r.name or f"PID {pid}"
-    assert s.trend is not None
-    if tab.tool_id == GRAPH:
-        title += " · Graph"
-    if title != tab.title:
-        tab.atoms[tab.keys.TITLE].set(title)
+    r = selected_process(tab, s, v, items)
+    if r is None:
+        return items
     ended = r is v.exits.get(pid)
-    if not r.birth:
-        items.append(
-            Item(
-                "uncertain",
-                "hint",
-                "Identity unavailable. This observation belongs only to this sample.",
-            )
-        )
-    if tab.tool_id == GRAPH:
-        series = s.trend.series(v, r, ended, expanded=True)
-        return _metric_items(
-            tab,
-            s,
-            items,
-            series,
-            f"{r.name}   ·   PID {pid}",
-            "Some process history is unavailable." if s.trend.failed else "",
-        )
+    assert s.trend is not None
 
     def open_metrics() -> None:
         params = dict(
@@ -93,15 +52,24 @@ def inspector_form(tab: Binding) -> list[Item]:
         )
         if s.history:
             params.update(version=v.version, history_recording=v.recording)
+        params["seconds"] = s.window
         tab.desk.open(ToolLink(GRAPH, params))
 
-    cpu, memory = s.trend.series(v, r, ended)
+    cpu, memory = s.trend.series(v, r, ended, seconds=s.window)
     items.extend(
         [
             Item(
                 "process",
                 "heading",
                 f"{r.name}   ·   PID {pid}" + ("   ·   Exited" if ended else ""),
+                row="process-heading",
+            ),
+            Item(
+                "menu",
+                "time-range",
+                "Graph time window",
+                value=s.window,
+                row="process-heading",
             ),
             Item("cpu-key", "label", f"CPU  ·  0–{cpu.maximum}%", row="keys"),
             Item("mem-key", "label", "RESIDENT MEMORY", row="keys"),
@@ -136,8 +104,8 @@ def inspector_form(tab: Binding) -> list[Item]:
         ]
     )
     items.append(Item("open-metrics", "button", "Graph process metrics", open_metrics))
-    if s.trend.failed:
-        items.append(Item("partial", "hint", "Some process history is unavailable."))
+    if s.trend.status:
+        items.append(Item("partial", "hint", s.trend.status))
     items.extend(
         [
             Item(
@@ -324,3 +292,52 @@ def inspector_form(tab: Binding) -> list[Item]:
             Item("show", "button", "Reveal protected details", lambda: s.reveal(v, r))
         )
     return items
+
+
+def selected_process(tab: Binding, s: State, v: View, items: list[Item]) -> Row | None:
+    """Use the same lifetime and boot checks for inspectors and graphs."""
+    assert v.sample is not None
+    pid = tab.params["pid"]
+    birth = tab.params["birth"]
+    r = v.sample.rows.get(pid)
+    if r is None or r.birth != birth:
+        r = v.exits.get(pid)
+    boot = tab.params.get("boot")
+    same_identity = v.sample.epoch == tab.params["epoch"]
+    if birth and boot:
+        # A process can survive a monitor restart. Never cross a machine reboot.
+        same_identity = v.boot == boot
+    if not birth:
+        same_identity = (
+            same_identity
+            and s.history is not None
+            and v.recording == tab.params.get("history_recording", s.source.name)
+            and v.version == tab.params["version"]
+        )
+    if not r or not same_identity or r.birth != birth:
+        s.revealed = None
+        items.extend(
+            [
+                Item(
+                    "absent",
+                    "hint",
+                    "Process no longer observed in this sample. Move the slider back to inspect its history.",
+                )
+            ]
+        )
+        return None
+    title = r.name or f"PID {pid}"
+    assert s.trend is not None
+    if tab.tool_id == GRAPH:
+        title += " · Graph"
+    if title != tab.title:
+        tab.atoms[tab.keys.TITLE].set(title)
+    if not r.birth:
+        items.append(
+            Item(
+                "uncertain",
+                "hint",
+                "Identity unavailable. This observation belongs only to this sample.",
+            )
+        )
+    return r

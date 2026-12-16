@@ -2,23 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from pyrolyze.desktop import PanelItem as Item
-    from PySide6.QtGui import QAction, QKeyEvent, QMouseEvent
+    from gryth_pyrolyze.appearance import Theme
+    from PySide6.QtGui import QKeyEvent, QMouseEvent
+    from PySide6.QtWidgets import QWidget
 
-    from ._ui_types import Surface
 
-
-def choose_metrics(surface: Surface, item: Item) -> None:
-    button = surface.controls[item.id]
-    selected, options = cast(
-        tuple[tuple[str, ...], tuple[tuple[str, str], ...]], item.value
-    )
-    toggle = item.action
-    assert toggle is not None
-    theme = surface.t
+def choose_metrics(button: QWidget, theme: Theme) -> None:
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QMenu
 
@@ -47,25 +39,6 @@ def choose_metrics(surface: Surface, item: Item) -> None:
         f"QMenu::item:selected {{background:{theme.selection or theme.panel};color:{theme.link};}}"
         f"QMenu::item:disabled {{color:{theme.muted};}}"
     )
-    actions: dict[str, QAction] = {}
-
-    def changed(key: str) -> None:
-        toggle(key)
-        update()
-
-    def update() -> None:
-        count = sum(a.isChecked() for a in actions.values())
-        for a in actions.values():
-            a.setEnabled(not a.isChecked() or count > 1)
-
-    for key, label in options:
-        a = menu.addAction(label)
-        actions[key] = a
-        a.setCheckable(True)
-        a.setChecked(key in selected)
-        a.triggered.connect(lambda checked, key=key: changed(key))
-    update()
-    try:
-        menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
-    finally:
-        menu.deleteLater()
+    menu.addActions(button.actions())
+    menu.aboutToHide.connect(menu.deleteLater)
+    menu.popup(button.mapToGlobal(button.rect().bottomLeft()))

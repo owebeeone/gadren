@@ -15,15 +15,12 @@ from .core_chart import CoreAreas, core_plot
 from .metric_chart import MetricAreas, colour, draw_metrics
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
     from typing import Any
 
     from gryth_pyrolyze.appearance import Theme
-    from pyrolyze.desktop import PanelItem as Item
-    from PySide6.QtGui import QPaintEvent
+    from PySide6.QtGui import QPaintEvent, QResizeEvent
 
-    from ._types import Box
-    from ._ui_types import Surface
     from .chart import PlotArea
 
 
@@ -54,6 +51,9 @@ def _trace(
     path = QPainterPath()
 
     def flush() -> None:
+        nonlocal path
+        if not path.elementCount():
+            return
         if path.elementCount() > 1:
             painter.drawPath(path)
             if limit is None:
@@ -62,9 +62,11 @@ def _trace(
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
                 painter.fillPath(path, tint)
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, low_density)
-        elif path.elementCount():
+        else:
             painter.drawPoint(path.currentPosition())
-        path.clear()
+        # clear() retains a move to (0, 0), which would join the next segment
+        # to the canvas origin and fill the space across recording gaps.
+        path = QPainterPath()
 
     for i, value in enumerate(values):
         if i in cuts or value is None:
@@ -86,6 +88,12 @@ def _trace(
 
 class _Plot:
     hover_filter: Hover
+    redraw: Callable[[], None] | None = None
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        if self.redraw:
+            self.redraw()
+
     layout_key: tuple[Any, ...] | None = None
 
     def present(
@@ -243,32 +251,3 @@ class PlotWidget(_Plot, QWidget):
 
 class PlotButton(_Plot, QPushButton):
     pass
-
-
-def put_plot(surface: Surface, item: Item, box: Box, size: int, detail: bool) -> None:
-    key = item.id
-    control = surface.controls.get(key)
-    assert isinstance(item.value, Series)
-    interactive = detail or item.value.per_process
-    if control is None:
-        if interactive:
-            control = PlotWidget(surface.body)
-        else:
-            control = PlotButton(surface.body)
-            control.clicked.connect(lambda: surface.invoke(key))
-        control.hover_filter = Hover(control)
-        surface.controls[key] = control
-        control.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
-        control.show()
-    assert isinstance(control, (PlotWidget, PlotButton))
-    control.setGeometry(*box)
-    control.setAccessibleName(surface.accessible(item))
-    control.setEnabled(item.enabled)
-    control.present(item.value, *box[2:], surface.t, size, detail)
-    tip = max(15, round(17 * surface.a.zoom * surface.a.font_scale / 10))
-    pick = (
-        (lambda point: surface.invoke(key, point))
-        if interactive and item.action
-        else None
-    )
-    control.hover_filter.present(control.area, surface.t, tip, pick)

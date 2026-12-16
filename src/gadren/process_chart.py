@@ -1,4 +1,4 @@
-"""Inspector previews for one process lifetime, bounded by the displayed trend."""
+"""Inspector previews for one process lifetime, ending at the selected observation."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from gyldan_core import Test as Predicate
 from gyldan_core.errors import NotThere
 
 from .chart import Series
+from .history import position
 from .records import METRICS
 
 if TYPE_CHECKING:
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 
     from gyldan_shared import CoreHandle
 
-    from ._types import Check, Fields
+    from ._types import Check, Fields, Point
     from .model import Row, Snapshot
     from .recording_schema import View
     from .timeline import HistoryWorker
@@ -37,14 +38,15 @@ COUNTERS = {
 }
 
 
-type Usage = dict[int, Fields | None]
+type Usage = dict[Point, Fields | None]
 
 
-def _values(row: Row, sample: Snapshot) -> Fields:
+def _values(row: Row, sample: Snapshot, gap: bool) -> Fields:
     return {
         **{key: getattr(row, key) for key in METRICS},
         "clock": sample.clock,
         "epoch": sample.epoch,
+        "gap": gap,
     }
 
 
@@ -99,20 +101,23 @@ def _metric_ids(fixed: CoreHandle, pid: int, birth: int, boot: str) -> Iterator[
 
 def read_usage(
     root: Path,
-    identity: tuple[str, str, int, int],
-    versions: Sequence[int],
+    identity: tuple[str, int, int],
+    points: Sequence[Point],
     stop: Event,
 ) -> Usage:
     """Resolve the metrics link once per bucket, newest snapshot first."""
-    recording, boot, pid, birth = identity
-    result: Usage = dict.fromkeys(versions)
+    boot, pid, birth = identity
+    recording = points[0][1]
+    result: Usage = dict.fromkeys(points)
     with Reader(root, recording) as reader:
         head = reader.h.snapshot(committed=True)
         state = _state(head, reader.session)
         entries = _entries(head, state)
         handles = {b.handle for b in state.buckets if b.entry in entries}
         child = None
-        for version in reversed(versions):
+        ids: tuple[str, ...] = ()
+        for point in points:
+            stamp, _, version = point
             if stop.is_set():
                 break
             bucket = next(
@@ -122,9 +127,11 @@ def read_usage(
                 continue
             # Match Reader._trend. Use the published change, never an open
             # child's current tip, which may include an unpublished sample.
+            switched = child is None or child.get_id() != bucket.handle
+            if not switched and not ids:
+                continue
             session = head.at(version).get_instance(reader.session)
             change = session.get_property_or("child_change").value
-            switched = child is None or child.get_id() != bucket.handle
             if switched:
                 child = _resolve(reader.h, bucket.handle)
             assert child is not None
@@ -140,12 +147,18 @@ def read_usage(
                 if finished and finished.value:
                     continue
                 sample = fixed.get_instance(bucket.sample)
+                if (
+                    sample.get_property_or("received").value != stamp
+                    or sample.get_property_or("boot").value != boot
+                ):
+                    continue
                 reading: Fields = {
                     key: prop.value if (prop := metric.get_property_or(key)) else None
                     for key in METRICS
                 }
-                result[version] = reading
+                result[point] = reading
                 reading.update(
+                    gap=sample.get_property_or("gap").value,
                     clock=sample.get_property_or("clock").value,
                     epoch=sample.get_property_or("epoch").value,
                 )
@@ -166,12 +179,25 @@ class ProcessTrend:
     ) -> None:
         self.worker, self.refresh = worker, refresh
         self.deliver = guard(self._complete)
-        self.identity: tuple[str, str, int, int] | None = None
+        self.identity: tuple[str, int, int] | None = None
         self.pending: Future[Usage] | None = None
         self.stop: threading.Event | None = None
         self.values: Usage = {}
-        self.requested: list[int] = []
-        self.failed: set[int] = set()
+        self.requested: list[Point] = []
+        self.failed: set[Point] = set()
+        self.progress: tuple[int, int] | None = None
+        self.seconds = 60
+
+    @property
+    def status(self) -> str:
+        if self.progress:
+            done, total = self.progress
+            return (
+                f"Loading process history…  {done:,} of {total:,} samples"
+                if total
+                else "Indexing history…"
+            )
+        return "Some process history is unavailable." if self.failed else ""
 
     def cancel(self) -> None:
         if self.pending is not None:
@@ -190,64 +216,103 @@ class ProcessTrend:
             self.failed.update(self.requested)
         self.refresh()
 
-    @overload
-    def series(
-        self, view: View, row: Row, ended: bool, *, expanded: Literal[False] = False
-    ) -> tuple[Series, Series]: ...
-    @overload
-    def series(
-        self, view: View, row: Row, ended: bool, *, expanded: Literal[True]
-    ) -> dict[str, Series]: ...
-    def series(
-        self, view: View, row: Row, ended: bool, *, expanded: bool = False
-    ) -> tuple[Series, Series] | dict[str, Series]:
+    def _observations(
+        self, view: View, row: Row, ended: bool, seconds: int
+    ) -> list[tuple[Point, Fields | None]]:
         assert view.sample is not None
-        identity = view.recording, view.boot, row.pid, row.birth
+        identity = view.boot, row.pid, row.birth
         if identity != self.identity:
             self.cancel()
             self.identity = identity
             self.values.clear()
             self.failed.clear()
-        points = [(p[0], p[1]) for p in view.trend] if row.birth else []
-        if not points:
-            points = [(view.version, view.received)]
-        versions = {version for version, _ in points}
-        self.failed.intersection_update(versions)
-        self.values = {k: v for k, v in self.values.items() if k in versions}
-        self.values[view.version] = None if ended else _values(row, view.sample)
+        if self.seconds != seconds:
+            self.cancel()
+            self.seconds = seconds
         source = self.worker.source
+        end = position(view)
+        timeline = source.timeline
+        points = timeline.process_points(view, seconds) if row.birth else [end]
+        if not view.boot:
+            points = [p for p in points if p[1] == view.recording]
+        retained = set(points)
+        self.failed.intersection_update(retained)
+        self.values = {p: v for p, v in self.values.items() if p in retained}
+        self.values[end] = None if ended else _values(row, view.sample, view.gap)
+        recent = timeline.recent_views()
         missing = []
-        for version, stamp in points:
-            if version in self.values or version in self.failed:
+        for point in points:
+            if point in self.values or point in self.failed:
                 continue
-            cached = source.timeline.cached((stamp, view.recording, version))
+            cached = recent.get(point)
             if cached is None or cached.sample is None:
-                missing.append(version)
+                missing.append(point)
                 continue
             prior = cached.sample.rows.get(row.pid)
-            self.values[version] = (
-                _values(prior, cached.sample)
+            self.values[point] = (
+                _values(prior, cached.sample, cached.gap)
                 if prior and prior.birth == row.birth and cached.boot == view.boot
                 else None
             )
-        if self.pending and not versions.intersection(self.requested):
+        if self.pending and not retained.intersection(self.requested):
             self.cancel()
         if missing and self.pending is None and not self.worker.pending:
+            # Bound background work, newest first. Each read uses one recording's
+            # handle directory. Completion wakes this tab for the next batch.
+            recording = missing[-1][1]
+            self.requested = []
+            for point in reversed(missing):
+                if point[1] == recording:
+                    self.requested.append(point)
+                    if len(self.requested) == 256:
+                        break
             self.stop = threading.Event()
-            self.requested = missing
             self.pending = self.worker.pool.submit(
-                read_usage, source.root, identity, missing, self.stop
+                read_usage, source.root, identity, self.requested, self.stop
             )
             self.pending.add_done_callback(self.deliver)
-        observations = [
-            ((stamp, view.recording, version), self.values.get(version))
-            for version, stamp in points
-        ]
+        self.progress = None
+        if row.birth and not timeline.ready:
+            self.progress = (0, 0)
+        elif missing:
+            self.progress = (len(points) - len(missing), len(points))
+        observations = [(point, self.values.get(point)) for point in points]
         # Exits retain the last counters for inspection, but are not new readings.
         while observations and observations[-1][1] is None:
             observations.pop()
         start = next((i for i, (_, pair) in enumerate(observations) if pair), 0)
-        observations = observations[start:]
+        return observations[start:]
+
+    @overload
+    def series(
+        self,
+        view: View,
+        row: Row,
+        ended: bool,
+        *,
+        seconds: int = 60,
+        expanded: Literal[False] = False,
+    ) -> tuple[Series, Series]: ...
+    @overload
+    def series(
+        self,
+        view: View,
+        row: Row,
+        ended: bool,
+        *,
+        seconds: int = 60,
+        expanded: Literal[True],
+    ) -> dict[str, Series]: ...
+    def series(
+        self,
+        view: View,
+        row: Row,
+        ended: bool,
+        *,
+        seconds: int = 60,
+        expanded: bool = False,
+    ) -> tuple[Series, Series] | dict[str, Series]:
+        observations = self._observations(view, row, ended, seconds)
         targets = tuple(point for point, _ in observations)
         times = tuple(point[0] for point in targets) or (view.received,)
         cpu = tuple(pair["cpu"] if pair else None for _, pair in observations) or (
@@ -258,13 +323,20 @@ class ProcessTrend:
         )
         ceiling = max(1, math.ceil(max(v or 0 for v in cpu) / 100)) * 100
         memory = max(1, max(v or 0 for v in rss))
-        progress = (0, 0) if self.pending else None
+        progress = self.progress
+        breaks = {
+            i
+            for i, (point, reading) in enumerate(observations)
+            if i and (point[1] != targets[i - 1][1] or (reading and reading["gap"]))
+        }
+        cuts = tuple(sorted(breaks))
         basic = (
             Series(
                 times,
                 cpu,
                 ceiling,
                 "%",
+                cuts=cuts,
                 progress=progress,
                 targets=targets,
                 per_process=True,
@@ -274,6 +346,7 @@ class ProcessTrend:
                 rss,
                 memory,
                 "MiB",
+                cuts=cuts,
                 progress=progress,
                 targets=targets,
                 per_process=True,
@@ -292,7 +365,7 @@ class ProcessTrend:
         }.items():
             if key in COUNTERS:
                 values = tuple(
-                    rate(readings[i - 1] if i else None, r, key)
+                    rate(readings[i - 1] if i and i not in breaks else None, r, key)
                     for i, r in enumerate(readings)
                 )
             else:
@@ -305,6 +378,7 @@ class ProcessTrend:
                 values or (None,),
                 100 if unit == "%" else max(1, peak),
                 unit,
+                cuts=cuts,
                 progress=progress,
                 targets=targets,
                 per_process=True,
