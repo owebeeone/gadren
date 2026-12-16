@@ -132,6 +132,17 @@ comparable enumeration. A failed or partial enumeration never proves
 exit. Mark affected observations uncertain, suspend actions and request a
 new complete baseline. A complete inventory can include inaccessible rows.
 
+**Temporary observations.** Within each accepted batch, replace the entire
+temporary subset atomically. Use ordinary additions keyed by epoch, sequence
+and row ordinal for all currently unidentifiable processes. A temporary row
+lasts one tick, even if the PID repeats. Keep old observations in history
+without an exit event. If a known identity becomes unreadable, remove it
+from the live set as uncertain when the temporary observation takes its
+place. That PID match resolves display occupancy only. Never infer death
+or carry values across the transition. When identity becomes readable,
+send a complete addition with a new CPU baseline. Reject conflicting
+current rows for one PID in the same machine snapshot.
+
 **Version proposal.** Request a supported major at launch. Check `Hello`
 before accepting samples. Reject incompatible majors, unknown required
 features and ambiguous encodings with a diagnostic. Permit additive minor
@@ -175,6 +186,15 @@ baseline. Excess lag invalidates the epoch even if packets keep arriving.
 After invalidation only a fresh baseline can restore live status. Propagate
 staleness to independent viewers through committed status or their own
 deadline if commits stop. Final timeout values need workload tests.
+
+On initial attachment, resume and each update, a viewer checks the last
+committed sample receipt time against the local monitoring clock and
+deadline before showing live status. An old receipt is stale. If elapsed
+time cannot be trusted, show unverified until timely sampling progress is
+established. A delivered selection, unrelated commit or repeated cursor
+never restarts the deadline. Recheck on a timer without waiting for a
+database notification, and again before actions. Stopped, stale, gapped
+and unverified sources cannot authorise actions.
 
 **Worked example.** Machine M, session S, boot B. Times use the monitor's
 clock. Letters denote birth tokens.
@@ -276,6 +296,14 @@ sample. A fresh query resolves the current visibility generation first.
 On a missed version or replaced handle, rebuild the selection from a fresh
 read. Treat notifications as wakeups and committed versions as authoritative.
 
+For every fresh read, intersect published visibility with the age cutoff
+computed at query time on the monitoring machine. Exclude whole buckets
+past the limit even if no writer has committed since monitoring stopped.
+Schedule a local refresh at expiry for open subscriptions. Apply the same
+filter when serving caches or reattaching. A query already pinned to its
+snapshot may finish without restoring expired rows to a fresh view. The
+precise treatment of a bucket straddling the cutoff remains open.
+
 A query worker sends immutable results through Gryth's `ui_guard` to GRIP
 on the UI thread. Check generation and version to reject late deliveries.
 Share source subscriptions, with independent sort and filter state per
@@ -293,6 +321,14 @@ create a dedicated remote environment using `uv`, with a virtual environment
 and `pip` fallback. Verify the target and compatible version before use.
 Report failure without modifying unrelated environments. Reconnect only to
 the configured source. Never convert a retry into installation consent.
+
+For an opted-in install, create a fresh, uniquely named environment in a
+user-controlled location. Record its ownership and incomplete status before
+installing packages. Publish it as selectable only after validation. Retry
+in a new environment after interruption. Offer explicit removal of unused
+Gadren-created environments only after rechecking ownership, location and
+lack of active users. Leave preinstalled, changed or uncertain paths intact
+and report them for manual inspection.
 
 **Process control (G13).** Historical, stale or uncertain selections cannot
 act. The executing host checks machine, boot, process identity, freshness
@@ -344,12 +380,12 @@ alternative or an explicit decision before expanding scope.
 
 | Phase and scope | Inputs and main risk | Deliverable and exit check |
 | --- | --- | --- |
-| 1. Protocol fixtures (G4–G6, G10–G11) | Accepted requirements, TAUT codecs and prototype. Risk of ambiguous patches or unbounded reads. | Define the schema, limits, reducer and golden streams. Replay the worked example, duplicates, missing parts, denied fields, incompatible versions and corrupt frames. Verify no partial publication or false exits. |
-| 2. Capture experiment (G1, G4–G5, G11) | Phase 1 fixtures and native OS access. Identity quality and overhead vary by OS. | Build one bundled adapter and compare C++ batching with the prototype. Verify codec parity, PID reuse, change detection, cancellation, memory bounds and wheel import. Measure capture cost before selecting the boundary. |
+| 1. Protocol fixtures (G4–G6, G10–G11) | Accepted requirements, TAUT codecs and prototype. Risk of ambiguous patches or unbounded reads. | Define the schema, limits, reducer and golden streams. Replay the worked example, duplicates, missing parts, denied fields, incompatible versions and corrupt frames. Verify no partial publication or false exits. Replay denied → denied → identified with possible PID reuse. Expect one live row, uncertain history and no CPU continuity. |
+| 2. Capture experiment (G1, G4–G5, G11) | Phase 1 fixtures and native OS access. Identity quality and overhead vary by OS. | Build one bundled adapter and compare C++ batching with the prototype. Verify codec parity, PID reuse, change detection, cancellation, memory bounds and wheel import. Measure capture cost before selecting the boundary. Then implement remaining adapters or prove shared coverage. Require a working bundled capture smoke test on every G1 target before qualification. |
 | 3. Protected recorder (G7–G9, G11–G12) | Phases 1–2, Gyldan and OS credential stores. Resolve first-use policy before real metadata. | Implement session ownership, key setup, encryption and atomic ingestion. Restart after interrupted writes. Probe arguments and environment with a fake marker across files, journals, indexes and logs. Verify authorised recovery, locked and missing keys, no plaintext and no duplicate batches. |
-| 4. History and live queries (G7, G10–G11, G14) | Phase 3, Shared transactions and snapshots. Pinned storage and child discovery may limit physical rotation. | Deliver live selection, replay and retention. Rotate with a running process and an exit. Exercise age, size and both, concurrent readers and independent writers. A held query finishes and a fresh query from the same viewer excludes expiry. Reopen without earlier buckets and measure physical space separately. |
-| 5. Desktop and modes (G2–G4, G7–G8, G11–G12) | Phase 4 and Gryth. Risk of duplicate capture or stale delivery. | Run the same two plugins on two providers with no toolkit branches. Dock and detach multiple instances. Verify independent filters, totals, historical inspection after exit, hidden protected fields and late updates. Test all three modes and monitor ownership on close. |
-| 6. Remote monitoring (G6, G9–G10, G12) | Phases 1–5 and a compatible remote wheel. Version drift and disconnects can corrupt continuity. | Exercise installed and opt-in setup paths with a local SSH stand-in and real TAUT frames. Test fallback, interrupted setup, bounded retries, fresh epochs and visible gaps. Verify on a separately authorised remote host before claiming support. |
+| 4. History and live queries (G7, G10–G11, G14) | Phase 3, Shared transactions and snapshots. Pinned storage and child discovery may limit physical rotation. | Deliver live selection, replay and retention. Rotate with a running process and an exit. Exercise age, size and both, concurrent readers and independent writers. Stop the monitor and cross an age cutoff without commits. A pinned query finishes while fresh queries in the same and newly attached viewers exclude expired data. Reopen without earlier buckets and measure physical space separately. |
+| 5. Desktop and modes (G2–G4, G7–G8, G11–G12) | Phase 4 and Gryth. Risk of duplicate capture or stale delivery. | Run the same two plugins on two providers with no toolkit branches. Dock and detach multiple instances. Verify independent filters, totals, historical inspection after exit, hidden protected fields and late updates. Test all three modes and monitor ownership on close. Attach hours after a crash, then make unrelated commits. Verify immediate and persistent stale or unverified status with actions disabled until fresh sampling. |
+| 6. Remote monitoring (G6, G9–G10, G12) | Phases 1–5 and a compatible remote wheel. Version drift and disconnects can corrupt continuity. | Exercise installed and opt-in setup paths with a local SSH stand-in and real TAUT frames. Test fallback, interrupted setup, safe retry and removal without touching preinstalled or uncertain paths, bounded retries, fresh epochs and visible gaps. Verify on a separately authorised remote host before claiming support. |
 | 7. Control (G13) | Verified OS identity and permission model. Remote policy is a separate decision. | Implement safe local actions and test with disposable processes. Cover historical refusal, denied permission, graceful failure, cancelled force and PID reuse during confirmation. The replacement survives. Require separate authority and lost-result tests before remote enablement. |
 | 8. Platform and budget qualification (G1, G5, all integration checks) | Prior increments and agreed workloads. Include startup, churn, steady state and slow consumers. | Build and install wheels in clean environments for every Gyldan target, including Linux, Raspberry Pi Linux ARM64, Windows and macOS including Apple silicon. Exercise headless and desktop flows. Verify PyPI installation only on an authorised release. Record per-host CPU results against the limits below. |
 
