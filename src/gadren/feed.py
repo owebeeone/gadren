@@ -1,91 +1,247 @@
-"""One sampling worker per Gryth tab, with at most one pending UI delivery."""
+"""Monitor-owned capture, independent of panels and viewer lifetime."""
 
+import queue
+import random
 import re
-from collections.abc import Callable
-from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
-from threading import Event, Lock, Thread
+import subprocess
+import sys
+import threading
+import time
+from contextlib import closing
+from importlib.metadata import version
+from pathlib import Path
 
-from .collector import Snapshot, samples
-from .protocol import read_snapshot
+import msgspec
+
+from . import protocol
+from .collector import Sampler
+from .model import difference
+from .protection import Keys, key_id
+from .store import Machine, Recorder
 
 
 def destination(value: str) -> str:
     if not re.fullmatch(r"(?:[\w.][\w.-]*@)?[\w][\w.-]*", value, flags=re.ASCII):
-        raise ValueError("Use an SSH host alias or [user@]hostname")
+        raise ValueError("use an SSH host alias or [user@]hostname")
     return value
 
 
-def ssh_command(host: str, interval: float) -> list[str]:
+def ssh(host, command):
     return [
-        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-        "-o", "ServerAliveInterval=10", "--", destination(host),
-        "gadren", "collect", "--interval", str(float(interval)),
+        "ssh",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=10",
+        "--",
+        destination(host),
+        command,
     ]
 
 
-def _terminate(process: Popen) -> None:
-    if process.poll() is None:
-        process.terminate()
+def capture(sampler: Sampler, interval_ms: int, stop):
+    previous = None
+    period = interval_ms / 1000
+    deadline = time.monotonic()
+    while not stop.is_set():
+        if previous is not None and time.monotonic() - deadline >= period:
+            raise TimeoutError("sampling overrun")
+        current = sampler.sample()
+        yield difference(previous, current, sampler.touched)
+        previous = current
+        deadline += period
+        if stop.wait(max(0, deadline - time.monotonic())):
+            return
+
+
+def serve(source, out):
+    start = protocol.read_start(source)
+    sampler = Sampler(start["key"])
+    interval = start["interval_ms"]
+    protocol.hello(
+        out, sampler.epoch, sampler.boot, version("gadren"), interval, sys.platform
+    )
+    for batch in capture(sampler, interval, threading.Event()):
+        protocol.send(out, batch)
+
+
+def _remote(machine, key, stop):
+    cmd = "gadren collect --protocol 2"
+    if machine.environment:
+        from .remote import launcher
+
+        cmd = launcher(machine.environment)
+    cmdline = ssh(machine.host, cmd)
+    events = queue.Queue(maxsize=2)
+    closed = threading.Event()
+
+    def put(item):
+        while not closed.is_set():
+            try:
+                events.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    with subprocess.Popen(
+        cmdline,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as child:
+
+        def pump():
+            try:
+                protocol.start(child.stdin, key, machine.interval_ms)
+                child.stdin.close()
+                header = protocol.read_hello(child.stdout, machine.interval_ms)
+                put(header)
+                while not closed.is_set():
+                    put(protocol.receive(child.stdout))
+            except (OSError, ValueError, EOFError):
+                put(ConnectionError("SSH or TAUT failure"))
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
         try:
-            process.wait(timeout=1)
-        except TimeoutExpired:
-            process.kill()
-            process.wait()
+            deadline = time.monotonic() + 15
+            header = None
+            origin = None
+            grace = 3 * machine.interval_ms / 1000
+            while not stop.is_set():
+                if time.monotonic() > deadline:
+                    raise TimeoutError
+                try:
+                    item = events.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if isinstance(item, Exception):
+                    raise item
+                if header is None:
+                    header = item
+                    continue
+                if origin is None and item.base != -1:
+                    raise ValueError("missing initial inventory")
+                if origin is not None and item.base == -1 and item.seq != 0:
+                    raise ValueError("invalid initial sequence")
+                if item.epoch != header["epoch"]:
+                    raise ValueError("unexpected epoch")
+                now = time.monotonic()
+                lag = now - item.clock / 1e9
+                if origin is None:
+                    origin = lag
+                if abs(lag - origin) > grace:
+                    raise TimeoutError
+                deadline = now + grace
+                yield item, header["boot"], header["build"]
+        finally:
+            closed.set()
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+            reader.join(timeout=2)
 
 
-class Feed:
-    def __init__(self, host: str | None, interval: float, deliver: Callable):
-        self.host = host
-        self.interval = interval
-        self.deliver = deliver
-        self.stop = Event()
-        self.child: Popen | None = None
-        self.lock = Lock()
-        self.pending: Snapshot | str | None = None
-        self.thread = Thread(target=self._run, name="gadren-feed", daemon=True)
+def _local(machine, key, stop):
+    # Local capture stays in-process to avoid duplicating serialisation work.
+    sampler = Sampler(key)
+    build = version("gadren")
+    for batch in capture(sampler, machine.interval_ms, stop):
+        yield batch, sampler.boot, build
+
+
+class Monitor:
+    def __init__(self, root: Path, machine: Machine, count=0):
+        self.root = root
+        self.machine = machine
+        self.stop = threading.Event()
+        self.count = count
+        self.error = None
+        self.ready = threading.Event()
+        self.name = None
+        self.thread = threading.Thread(target=self.run, name="gadren-monitor")
+
+    def start(self):
+        self.thread.start()
+        self.ready.wait()
+        if not self.name:
+            raise RuntimeError(self.error)
+        return self.name
 
     def close(self):
         self.stop.set()
-        if self.child is not None:
-            _terminate(self.child)
-        self.thread.join(timeout=2)
+        if self.thread.ident is not None:
+            self.thread.join()
 
-    def take(self) -> Snapshot | str | None:
-        with self.lock:
-            result, self.pending = self.pending, None
-            return result
-
-    def _post(self, value: Snapshot | str):
-        with self.lock:
-            notify = self.pending is None
-            self.pending = value
-        if notify:
-            self.deliver()
-
-    def _run(self):
+    def run(self):
         try:
-            if self.host is None:
-                for sample in samples(self.interval, self.stop):
-                    self._post(sample)
-            else:
-                self._remote(self.host)
-        except Exception as exc:
-            if not self.stop.is_set():
-                self._post(f"{self.host or 'Local collector'} · {exc}")
-
-    def _remote(self, host: str):
-        # Inherit stderr for SSH diagnostics. Only stdout carries TAUT.
-        with Popen(ssh_command(host, self.interval), stdin=DEVNULL, stdout=PIPE) as child:
-            self.child = child
-            try:
-                while not self.stop.is_set():
-                    sample = read_snapshot(child.stdout)
-                    if sample is None:
-                        code = child.wait(timeout=2)
-                        raise ConnectionError(
-                            f"SSH stream ended (exit {code}). Check authentication "
-                            "and the remote gadren command, then reopen this tool."
+            with Recorder(self.root, self.machine) as writer:
+                self.name = writer.name
+                self.ready.set()
+                key = b""
+                if not self.machine.metrics_only:
+                    try:
+                        key = Keys(self.root).public()
+                    except Exception:  # noqa: BLE001 - credential backends fail closed
+                        print(
+                            "OS credential store unavailable. Recording metrics only.",
+                            file=sys.stderr,
                         )
-                    self._post(sample)
-            finally:
-                _terminate(child)
+                        self.machine = msgspec.structs.replace(
+                            self.machine, metrics_only=True
+                        )
+                        writer.configure(self.machine)
+                self._record(writer, key)
+        except Exception as exc:  # noqa: BLE001 - report only exception type across monitor boundary
+            self.error = f"Monitor stopped ({type(exc).__name__})"
+        finally:
+            self.ready.set()
+
+    def _record(self, writer, key):
+        source = _remote if self.machine.host else _local
+        delay = 1
+        written = 0
+        while not self.stop.is_set():
+            try:
+                with closing(source(self.machine, key, self.stop)) as batches:
+                    for batch, boot, build in batches:
+                        if self.stop.is_set():
+                            break
+                        if writer.machine.version != build:
+                            writer.configure(
+                                msgspec.structs.replace(writer.machine, version=build)
+                            )
+                        blobs = [r.sealed for r in batch.adds if r.sealed]
+                        blobs.extend(
+                            c.values["sealed"]
+                            for c in batch.changes
+                            if c.values.get("sealed")
+                        )
+                        if blobs and (
+                            not key or any(not b.startswith(key_id(key)) for b in blobs)
+                        ):
+                            raise ValueError("unexpected metadata envelope")
+                        if batch == writer.last and writer.state.status == "recording":
+                            continue
+                        writer.append(batch, boot)
+                        written += 1
+                        if batch.seq >= 1:
+                            delay = 1
+                        if self.count and written >= self.count:
+                            return
+            except (OSError, ValueError, EOFError) as exc:
+                if self.stop.is_set():
+                    break
+                writer.mark(f"gap · {type(exc).__name__} · retry in {delay}s")
+                print(writer.state.status, file=sys.stderr)
+                self.stop.wait(delay * random.uniform(0.85, 1))
+                delay = min(60, delay * 2)

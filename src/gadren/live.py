@@ -1,0 +1,94 @@
+"""One live Gyldan query shared by the active tool bindings."""
+
+import asyncio
+import threading
+import time
+from contextlib import aclosing
+
+from .store import Reader
+
+
+class Live:
+    def __init__(self, root, name):
+        self.root = root
+        self.name = name
+        self.lock = threading.Lock()
+        self.callbacks = set()
+        self.latest = None
+        self.thread = None
+        self.loop = None
+        self.task = None
+
+    def subscribe(self, callback):
+        with self.lock:
+            self.callbacks.add(callback)
+            if len(self.callbacks) == 1:
+                self.thread = threading.Thread(target=self._worker, daemon=True)
+                self.thread.start()
+            if self.latest is not None:
+                callback(self.latest)
+
+    def unsubscribe(self, callback):
+        with self.lock:
+            self.callbacks.discard(callback)
+            if self.callbacks:
+                return
+            if self.loop and self.task and not self.loop.is_closed():
+                self.loop.call_soon_threadsafe(self.task.cancel)
+            thread = self.thread
+        if thread:
+            thread.join(timeout=3)
+        with self.lock:
+            self.latest = None
+
+    def _worker(self):
+        try:
+            asyncio.run(self._run())
+        except asyncio.CancelledError:
+            pass
+
+    def _post(self, view):
+        with self.lock:
+            self.latest = view
+            for callback in self.callbacks:
+                callback(view)
+
+    async def _run(self):
+        with self.lock:
+            if not self.callbacks:
+                return
+            self.loop = asyncio.get_running_loop()
+            self.task = asyncio.current_task()
+        while True:
+            try:
+                with Reader(self.root, self.name) as reader:
+                    async with aclosing(reader.watch()) as stream:
+                        pending = asyncio.create_task(anext(stream))
+                        live = False
+                        view = None
+                        try:
+                            while True:
+                                done, _ = await asyncio.wait([pending], timeout=0.5)
+                                if done:
+                                    view = pending.result()
+                                    self._post(view)
+                                    live = view.live()
+                                    pending = asyncio.create_task(anext(stream))
+                                elif view is not None and (
+                                    live != view.live()
+                                    or (
+                                        view.sample
+                                        and view.machine.age
+                                        and time.time()
+                                        >= view.received + view.machine.age
+                                    )
+                                ):
+                                    view = reader.read()
+                                    self._post(view)
+                                    live = view.live()
+                        finally:
+                            pending.cancel()
+                            await asyncio.gather(pending, return_exceptions=True)
+            except Exception as exc:  # noqa: BLE001 - recover across query provider failures
+                self._post(f"Query unavailable ({type(exc).__name__}). Retrying…")
+                await asyncio.sleep(1)

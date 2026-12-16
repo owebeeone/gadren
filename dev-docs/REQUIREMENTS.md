@@ -45,6 +45,8 @@ views. Opening or closing a panel does not start or stop a monitor.
 **G9 — Machine configuration.** Use one `Machine` concept in the existing
 Gyldan data model for SSH connection settings, the installation environment,
 collector version and monitoring parameters. SSH handles credentials.
+Expose saved connections and their process lists through the Machines panel
+in the Gadren menu. Keep monitor startup independent of opening a list.
 
 **G6 — Collection sources.** Run a headless collector locally or launch it
 remotely through SSH and stream samples using TAUT. Support a preinstalled
@@ -75,7 +77,8 @@ plus system CPU and memory totals. Reflect process starts and exits. Each
 list maintains its own sorting and filtering.
 
 **G11 — Process Inspector.** Let users open independent inspectors for
-multiple processes. Show executable path, arguments, environment, resident
+multiple processes. Title each targeted inspector tab with the process name.
+Show executable path, arguments, environment, resident
 set size (RSS), shared memory and other available statistics. Preserve these
 details in history after exit, subject to retention and access controls.
 Distinguish unavailable or inaccessible values from measured zero.
@@ -94,8 +97,9 @@ disclosure.
 records. Disable actions on history. Before acting, verify the machine,
 process identity beyond PID and current permissions. Reject a stale target
 even if another process has reused its PID. Report permission failures. Offer
-graceful termination where the OS supports it. Force termination requires a
-separate explicit confirmation for the verified target. Never escalate
+graceful termination where the OS supports it. Request exit and Force terminate
+each require a separate confirmation dialog naming the verified process, PID and
+action. Keep the original controls in place and default to Cancel. Never escalate
 automatically.
 
 ## History retention
@@ -131,7 +135,7 @@ Use these scenarios to verify the numbered requirements.
 | G6, G9, G10 | Select local and remote sources from stored `Machine` settings. Simulate SSH with real TAUT frames and verify local persistence. Check preinstalled and opt-in setup paths, including fallback. Interrupt and restore the stream. Verify increasing retry delays and a visible history gap. Repeat on an authorised remote host. |
 | G5 | Benchmark representative workloads at one sample per second on each target, including Raspberry Pi. Sum CPU time across participating processes per host, divide by elapsed time and multiply by 100. Compare headless and combined totals with their strict limits. |
 | G12 | Inject a fake secret into arguments and environment. Check database files, journals, indexes and logs for plaintext. Verify first-use key creation, unattended capture, authorised recovery, locked-store prompting and safe failure with unavailable keys. |
-| G13 | Use disposable processes to test graceful exit, refusal, cancelled and confirmed force termination. Check historical selection and denied permission. After target verification, simulate PID reuse while confirmation is pending. Confirm and verify that the stale action fails, the replacement survives and no automatic escalation occurs. |
+| G13 | Use disposable processes to test graceful exit, refusal, cancellation and confirmation of both actions. Check historical selection and denied permission. After target verification, simulate PID reuse while confirmation is pending. Confirm and verify that the stale action fails, the replacement survives and no automatic escalation occurs. |
 | G14 | Cross bucket boundaries with age alone, size alone and both limits. Hold a snapshot across expiry and let its query finish safely. Verify oldest-first exclusion for new readers and for a fresh query outside the snapshot from the same viewer. Reopen the store and measure data and journal space separately before and after reader release. |
 
 ## Proposals and open decisions

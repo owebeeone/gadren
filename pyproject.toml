@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling>=1.27"]
-build-backend = "hatchling.build"
+requires = ["scikit-build-core>=0.11"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "gadren"
@@ -9,6 +9,10 @@ description = "A Gryth task manager and headless TAUT process collector"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+  "gyldan==0.0.0a15",
+  "msgspec>=0.19,<1",
+  "PyNaCl>=1.5,<2",
+  "keyring>=25,<26",
   "psutil>=7.2,<8",
   "taut-proto>=0.12.1,<0.13",
   "taut-shape>=0.12,<0.13",
@@ -18,10 +22,17 @@ dependencies = [
 desktop = ["pyrolyze-gryth[qt6]>=0.1,<0.2"]
 tk = ["pyrolyze-gryth[tk]>=0.1,<0.2"]
 appkit = ["pyrolyze-gryth[appkit]>=0.1,<0.2; sys_platform == 'darwin'"]
-test = ["pytest>=8"]
+test = ["pytest>=8", "tree-sitter>=0.25", "tree-sitter-cpp>=0.23"]
 
 [project.scripts]
 gadren = "gadren.cli:main"
 
 [project.entry-points."gryth.plugins"]
-tasks = "gadren.desktop:plugin"
+processes = "gadren.desktop:processes"
+inspector = "gadren.desktop:inspector"
+
+[tool.scikit-build]
+wheel.py-api = "cp312"
+wheel.packages = ["src/gadren"]
+sdist.include = ["CMakeLists.txt", "native/**"]
+sdist.exclude = ["dev-docs/**", "build/**", "dist/**"]

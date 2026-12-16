@@ -1,0 +1,162 @@
+from nacl.public import PrivateKey
+
+from gadren.model import Row, Snapshot, difference
+from gadren.protection import protect
+from gadren.store import Machine, Reader, Recorder
+
+
+def test_history(tmp_path):
+    key = PrivateKey.generate()
+    sealed = protect(
+        bytes(key.public_key), "boot", 42, 1, {"arguments": ["FakeSecret449"]}
+    )
+    row = Row(42, 1, "test", None, 20, detail="protected", sealed=sealed)
+    a = Snapshot("a", 0, 1, 10, 100, 40, {42: row})
+    b = Snapshot("a", 1, 2, 12, 100, 41, {})
+    with Recorder(tmp_path, Machine(age=5, bucket=2)) as rec:
+        rec.append(difference(None, a), "boot", 100)
+        with Reader(tmp_path, rec.name) as r:
+            pinned = r.read(now=100)
+            assert pinned.live(100)
+            assert not r.read(now=150).live(150)
+            rec.append(difference(a, b), "boot", 102)
+            assert r.read(now=102).exits[42].sealed == sealed
+            assert r.read(offset=1, now=102).sample == a
+            rec.mark("gap")
+            assert not r.read(now=102).live(102)
+            rec.append(
+                difference(None, Snapshot("b", 0, 3, 10, 100, 30, {42: row})),
+                "boot",
+                104,
+            )
+            assert r.read(now=104).gap
+            assert r.read(now=106, offset=2).sample is None
+    with Reader(tmp_path, rec.name) as r:
+        assert r.read(now=105).sample.epoch == "b"
+        assert not r.read(now=105).live(105)
+        assert r.read(now=112).sample is None
+    assert pinned.sample == a
+    assert not any(
+        b"FakeSecret449" in f.read_bytes()
+        for f in tmp_path.rglob("*")
+        if f.is_file() and f.stat().st_size < 32 * 1024**2
+    )
+
+
+def test_size_expiry_and_watch(tmp_path):
+    import asyncio
+    from contextlib import aclosing
+
+    async def exercise():
+        with (
+            Recorder(tmp_path, Machine(size=420)) as rec,
+            Reader(tmp_path, rec.name) as reader,
+        ):
+            async with aclosing(reader.watch()) as stream:
+                assert (await anext(stream)).sample is None
+                prev = None
+                for seq in range(12):
+                    new = Snapshot(
+                        "a", seq, seq + 1, 20, 100, 40, {8: Row(8, 2, "X", rss=seq)}
+                    )
+                    batch = difference(prev, new)
+                    rec.append(batch, "b")
+                    rec.append(batch, "b")
+                    prev = new
+                view = await asyncio.wait_for(anext(stream), 3)
+                assert view.sample == prev and view.logical <= 420
+                assert reader.read(11).sample is None
+
+    asyncio.run(exercise())
+
+
+def test_stale_while_monitor_silent(tmp_path):
+    with Recorder(tmp_path, Machine()) as rec, Recorder(tmp_path, Machine()) as other:
+        snap = Snapshot("first", 0, 100, 10, 1000, 300, {4: Row(4, 10, "fake")})
+        rec.append(difference(None, snap), "boot", 10)
+        with (
+            Reader(tmp_path, rec.name) as reader,
+            Reader(tmp_path, rec.name) as another,
+        ):
+            assert not reader.read(now=3600).live(3600)
+            rec.configure(Machine(version="new"))
+            other.append(difference(None, snap), "boot", 3599)
+            assert not another.read(now=3600).live(3600)
+            rec.mark("gap · disconnected")
+            baseline = Snapshot("second", 0, 200, 10, 1000, 330, {})
+            rec.append(difference(None, baseline), "boot", 3601)
+            v = reader.read(now=3602)
+            assert v.live(3602) and v.gap_since == 10 and "disconnected" in v.reason
+            assert not v.exits and v.gaps == 1
+
+
+def test_uncertain_commit(tmp_path, monkeypatch):
+    with Recorder(tmp_path, Machine()) as rec:
+        snap = Snapshot("first", 0, 100, 10, 1000, 300, {})
+        original = rec._publish
+
+        def ambiguous(*args):
+            original(*args)
+            raise OSError("simulated lost result")
+
+        monkeypatch.setattr(rec, "_publish", ambiguous)
+        rec.append(difference(None, snap), "boot")
+        rec.append(difference(None, snap), "boot")
+        with Reader(tmp_path, rec.name) as reader:
+            assert reader.read().sample == snap
+            assert reader.read(1).sample is None
+
+
+def test_rotation_both_limits_and_replay(tmp_path):
+    with Recorder(tmp_path, Machine(bucket=2, age=10, size=1200)) as rec:
+        prev = None
+        for i in range(12):
+            snap = Snapshot("a", i, i + 1, 10, 100, 35, {6: Row(6, 1, "x", rss=i)})
+            rec.append(difference(prev, snap), "b", i + 100)
+            prev = snap
+        with Reader(tmp_path, rec.name) as reader:
+            assert reader.read(now=111).logical <= 1200
+            assert reader.read(now=111, offset=11).sample is None
+            assert reader.read(now=111, offset=1).sample.rows[6].rss == 10
+    with Reader(tmp_path, rec.name) as fresh:
+        assert fresh.read(now=112).sample == snap
+        assert fresh.read(now=121).sample is None
+
+
+def test_machine_history_overlaps_and_retention(tmp_path):
+    import time
+
+    from gadren.history import query
+    from gadren.live import Live
+    from gadren.panels import State
+
+    now = int(time.time())
+
+    def write(rec, offsets):
+        prev = None
+        for seq, offset in enumerate(offsets):
+            current = Snapshot("test", seq, seq + 1, 12, 100, 41, {})
+            rec.append(difference(prev, current), "boot", now + offset)
+            prev = current
+
+    with Recorder(tmp_path, Machine()) as one:
+        write(one, [-50, -30, -10])
+    with Recorder(tmp_path, Machine(host="other")) as remote:
+        write(remote, [-1])
+    with Recorder(tmp_path, Machine(age=2)) as expired:
+        write(expired, [-4])
+    with Recorder(tmp_path, Machine()) as two:
+        write(two, [-40, -30, 0])
+        with Reader(tmp_path, two.name) as reader:
+            live = reader.read()
+        current = live
+        for offset, rec in [(-10, one), (-30, two), (-30, one), (-40, two), (-50, one)]:
+            current, skipped = query(tmp_path, current)
+            assert not skipped and not current.live()
+            assert (current.received, current.recording) == (now + offset, rec.name)
+        assert query(tmp_path, current) == (None, False)
+        closest, _ = query(tmp_path, live, until=now - 31)
+        assert closest.received == now - 40
+        s = State(Live(tmp_path, two.name), latest=live)
+        s.seek(live.version, remote.name)
+        assert s.blocked and not s.history
