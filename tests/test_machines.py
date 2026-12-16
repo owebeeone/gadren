@@ -162,11 +162,27 @@ def exercise(root, backend):
                 for v in desk.host.views.values()
                 if "add-machine" in getattr(v, "items", {})
             )
+
+            def pump():
+                desk.host.tick()
+                if backend == "tk":
+                    native.host.root.update()
+                else:
+                    from PySide6.QtWidgets import QApplication
+
+                    QApplication.processEvents()
+
             page.invoke("add-machine")
-            desk.host.tick()
+            pump()
+            assert page.items["metrics-only"].value
+            page.invoke("metrics-only")
+            pump()
+            assert not page.items["metrics-only"].value
+            page.invoke("metrics-only")
+            pump()
             page.invoke("host", "test.invalid")
             page.invoke("save")
-            desk.host.tick()
+            pump()
             assert len(saved(root)) == 1
             assert "open-" + older.name not in page.items
             assert len([i for i in page.items if i.startswith("open-")]) == 2

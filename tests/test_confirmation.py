@@ -25,7 +25,7 @@ def test_confirmation(backend, tmp_path):
 
 
 def exercise(backend, root):
-    from gadren import panels
+    from gadren import panel_state as panels
     from gadren.desktop import mounted
     from gadren.model import Row, Snapshot, difference
     from gadren.store import Machine, Recorder, View

@@ -112,7 +112,7 @@ def test_denied_never_escalates(monkeypatch, tmp_path):
         attempts.append(force)
         raise PermissionError
 
-    monkeypatch.setattr("gadren.panels.act", deny)
+    monkeypatch.setattr("gadren.panel_state.act", deny)
     row = Row(9, 1, "fictional")
     snap = Snapshot("a", 0, 1, 0, 100, 50, {9: row})
     with Recorder(tmp_path, Machine()) as rec:

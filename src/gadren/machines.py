@@ -11,7 +11,7 @@ from pyrolyze.desktop import PanelItem as Item
 from .feed import Monitor, destination
 from .history import inventory
 from .live import Live
-from .panels import LIST, host_label, when
+from .panel_state import LIST, host_label, when
 from .records import set_changes
 from .remote import check_id
 from .store import MACHINE_FIELDS, Catalog, Machine, sessions
@@ -233,7 +233,7 @@ class MachinePanel:
                     getattr(e, key),
                 )
             yield Item(
-                "metrics",
+                "metrics-only",
                 "button",
                 "Metrics only · On"
                 if e.metrics

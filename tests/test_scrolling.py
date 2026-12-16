@@ -490,6 +490,12 @@ def exercise(backend, root):
                 if "detail-plot" in v.controls and v.mount.tab.title == "CPU Cores"
             )
             wait_for(lambda: all(cores.items["detail-plot"].value.cores))
+            # A shell-only revision must not rebuild the tab's form.
+            frame = cores.mount.rows
+            assert frame
+            desk.changed()
+            pump()
+            assert cores.mount.rows is frame
             grid = cores.controls["detail-plot"]
             area = grid.plot_area if backend == "tk" else grid.hover_filter.area
             assert len(area.tiles) == 12

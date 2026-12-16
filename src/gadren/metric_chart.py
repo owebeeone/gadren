@@ -101,7 +101,7 @@ class MetricAreas:
         )
 
 
-def draw_metrics(series, width, height, theme, size):
+def draw_metrics(series, width, height, theme, size, *, background=False):
     w, h = width * 2, height * 2
     image = Image.new("RGB", (w, h), theme.window)
     draw = ImageDraw.Draw(image)
@@ -144,6 +144,8 @@ def draw_metrics(series, width, height, theme, size):
         return left + (right - left) * (t - start) / span if span else right
 
     areas = []
+    labels_at = []
+    limits = {}
     # Label the visible lines without reserving space for unselected metrics.
     legend_x, legend_y = 12, 18 if series.progress is not None else 4
     for key, _ in series.lines:
@@ -178,6 +180,9 @@ def draw_metrics(series, width, height, theme, size):
             if j == len(panes) - 1 and (
                 i or span and right - left > 2 * font.getlength("00:00:00")
             ):
+                if background:
+                    labels_at.append((x / 2, (bottom + 16) / 2, i, ticks))
+                    continue
                 draw.text(
                     (x, bottom + 16),
                     _clock(start + span * i / ticks, 0 < span < 1),
@@ -214,6 +219,9 @@ def draw_metrics(series, width, height, theme, size):
                     stroke_width=2,
                     stroke_fill=base,
                 )
+            if background:
+                limits[group[0][1].unit] = maximum
+                continue
             for key, line in group:
                 ink = colour(theme, key)
                 cuts = set(line.cuts)
@@ -237,5 +245,7 @@ def draw_metrics(series, width, height, theme, size):
                             (xcoord(stamp), bottom - (bottom - top) * value / maximum)
                         )
                 flush()
+    if background:
+        image.info.update(ticks=labels_at, limits=limits, label_size=font.size)
     image.info["plot_area"] = MetricAreas(tuple(areas), series.lines)
     return image

@@ -18,7 +18,7 @@ from pyrolyze.magic_tabs import PaneGroup
 
 from .live import Live
 from .machines import MACHINES, MachinePanel, Sources
-from .panels import CORES, CPU, GRAPH, INSPECT, LIST, MEMORY, State
+from .panel_state import CORES, CPU, GRAPH, INSPECT, LIST, MEMORY, State
 from .process_chart import ProcessTrend
 from .store import default_store, sessions
 from .timeline import HistoryWorker
@@ -32,13 +32,13 @@ def _taps(source, seed, *, system_only=False):
     elif name and name != source.name:
         raise ValueError("Unknown recording.")
     state = State(source)
-    frame = atom(seed.keys.key("gadren.frame"), initial="Waiting for the first sample…")
+    frame = atom(seed.keys.key("gadren.frame"), initial=0)
     pending = []
     lock = threading.Lock()
 
     def refresh():
         state.revision += 1
-        frame.set((state.revision, state.latest))
+        frame.set(state.revision)
 
     def complete(future):
         if future is state.worker.pending:

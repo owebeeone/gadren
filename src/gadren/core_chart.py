@@ -58,10 +58,10 @@ class CoreAreas:
         return f"CPU {core}  ·  " + self.total.reading(i, series.cores[i][core])
 
 
-def core_plot(series, width, height, theme, size):
+def core_plot(series, width, height, theme, size, *, background=False):
     columns, rows, _ = grid_layout(series, width, size)
     total_height = max(6 * size, round(height * 1.35 / (rows + 1.35)))
-    total = plot(series, width, total_height, theme, size, True)
+    total = plot(series, width, total_height, theme, size, True, background=background)
     w, h = 2 * width, 2 * height
     image = Image.new("RGB", (w, h), theme.window)
     image.paste(total)
@@ -88,7 +88,8 @@ def core_plot(series, width, height, theme, size):
         latest = series.cores[-1]
         value = series.label(latest[core]) if core < len(latest) else "—"
         draw.text((left, y), f"CPU {core}", font=font, fill=theme.text, anchor="lm")
-        draw.text((right, y), value, font=font, fill=theme.link, anchor="rm")
+        if not background:
+            draw.text((right, y), value, font=font, fill=theme.link, anchor="rm")
         draw.rectangle((left, top, right, bottom), fill=base)
         for tick in range(5):
             x = left + (right - left) * tick / 4
@@ -97,6 +98,8 @@ def core_plot(series, width, height, theme, size):
             line = top + (bottom - top) * tick / 2
             draw.line((left, line, right, line), grid, width=1)
 
+        if background:
+            continue
         segment = []
         for i, (fraction, values) in enumerate(
             zip(fractions, series.cores, strict=True)
@@ -115,6 +118,9 @@ def core_plot(series, width, height, theme, size):
         if segment:
             x, y = segment[-1]
             draw.ellipse((x - 4, y - 4, x + 4, y + 4), fill=theme.link)
+    if background:
+        image.info["ticks"] = total.info["ticks"]
+        image.info["tile_font"] = font.size
     image.info["plot_area"] = CoreAreas(total.info["plot_area"], tuple(areas))
     return image
 

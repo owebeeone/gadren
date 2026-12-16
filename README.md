@@ -285,7 +285,13 @@ uv pip install '.[desktop,tk,test]'
 python -m pytest -q
 python tools/measure.py --seconds 30
 python tools/measure.py --backend qt6 --seconds 30
+python tools/measure_panels.py
 ```
+
+The panel replay isolates viewer work using 12 logical CPUs and 930 synthetic
+processes in an offscreen Qt desktop. It checks that the CPU Cores graph
+advances at each step and reports CPU milliseconds per sample and per unrelated
+desktop change. It excludes collection and storage.
 
 Set `GADREN_TEST_WHEEL` to a matching built wheel to include the isolated
 offline install test. It requires uv with the dependencies cached. The

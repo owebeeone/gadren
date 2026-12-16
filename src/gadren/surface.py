@@ -17,6 +17,10 @@ class TaskMount(Mount):
     offset = 0
     pane_width = 0
 
+    def __init__(self, tab, invalidate):
+        super().__init__(tab.desk.host, "page", tab)
+        self.invalidate = invalidate
+
     def items(self):
         items = super().items()
         result = next((item.value for item in items if item.id == "results"), None)
@@ -47,6 +51,13 @@ class TaskMount(Mount):
         return super().accessible(item)
 
     def invoke(self, item, *args):
+        try:
+            return self._dispatch(item, *args)
+        finally:
+            if not self.tab.retired:
+                self.invalidate(lambda revision: revision + 1)
+
+    def _dispatch(self, item, *args):
         if item.id in ("menu", "metrics"):
             surface = next(
                 (v for v in self.shell.views.values() if v.mount is self), None

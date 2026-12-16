@@ -80,7 +80,9 @@ def qt_hover(control, area, theme, size, pick):
         control.hover_filter = hover
         control.installEventFilter(hover)
     hover = control.hover_filter
-    hover.guide.setStyleSheet(f"background:{theme.muted};")
+    guide_style = f"background:{theme.muted};"
+    if hover.guide.styleSheet() != guide_style:
+        hover.guide.setStyleSheet(guide_style)
     hover.area = area
     hover.pick = pick
     control.setCursor(Qt.CrossCursor if pick else Qt.PointingHandCursor)

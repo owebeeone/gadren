@@ -122,7 +122,7 @@ def _font(size):
     return ImageFont.load_default(size=size)
 
 
-def plot(series, width, height, theme, size, detail):
+def plot(series, width, height, theme, size, detail, *, background=False):
     w, h = width * 2, height * 2
     ink = theme.link if series.unit == "%" else theme.ok
     image = Image.new("RGB", (w, h), theme.window)
@@ -145,11 +145,11 @@ def plot(series, width, height, theme, size, detail):
         completed, total = series.progress
         # Keep the progress track separate from the plotted values and axes.
         draw.rounded_rectangle((left, 2, right, 12), 5, fill=theme.border)
-        if total and completed:
+        if total and completed and not background:
             draw.rounded_rectangle(
                 (left, 2, left + (right - left) * completed / total, 12), 5, fill=ink
             )
-        if not total:
+        if not total and not background:
             for x in range(left, right, 32):
                 draw.rectangle((x, 2, min(right, x + 16), 12), fill=ink)
         top += 16
@@ -166,10 +166,14 @@ def plot(series, width, height, theme, size, detail):
     ticks = max(1, min(8, int((right - left) / label_width) - 1)) if detail else 1
     if span and span < ticks:
         ticks = max(1, int(span))
+    labels_at = []
     for i in range(ticks + 1):
         x = left + (right - left) * i / ticks
         draw.line((x, top, x, bottom), grid, width=2)
         if i < ticks and (not span or right - left < 2 * label_width):
+            continue
+        if background:
+            labels_at.append((x / 2, (bottom + (14 if detail else 6)) / 2, i, ticks))
             continue
         label = _clock(start + span * i / ticks, fine)
         anchor = "lt" if not i else "rt" if i == ticks else "mt"
@@ -180,6 +184,24 @@ def plot(series, width, height, theme, size, detail):
             font=font,
             fill=theme.muted,
         )
+    if series.per_process and series.unit == "%" and ymax > 100:
+        y = bottom - 100 / ymax * (bottom - top)
+        for x in range(left, right, 16):
+            draw.line((x, y, min(x + 9, right), y), theme.text, width=2)
+        text = "100%"
+        if right - left > 2 * font.getlength(text):
+            draw.text(
+                (left + 5, y - 4),
+                text,
+                anchor="lb",
+                font=font,
+                fill=theme.text,
+                stroke_width=3,
+                stroke_fill=base,
+            )
+    if background:
+        image.info["ticks"] = labels_at
+        return image
     points = [
         None
         if value is None
@@ -209,21 +231,6 @@ def plot(series, width, height, theme, size, detail):
         else:
             draw.polygon(polygon, fill=mix(base, ink, 0.19))
         draw.line(segment, fill=ink, width=4 if detail else 3, joint="curve")
-    if series.per_process and series.unit == "%" and ymax > 100:
-        y = bottom - 100 / ymax * (bottom - top)
-        for x in range(left, right, 16):
-            draw.line((x, y, min(x + 9, right), y), theme.text, width=2)
-        text = "100%"
-        if right - left > 2 * font.getlength(text):
-            draw.text(
-                (left + 5, y - 4),
-                text,
-                anchor="lb",
-                font=font,
-                fill=theme.text,
-                stroke_width=3,
-                stroke_fill=base,
-            )
     if points[-1] is None:
         return image
     x, y = points[-1]
@@ -265,6 +272,11 @@ def put_chart(surface, item, box):
         size = round(
             (24 if detail else 19) * surface.a.zoom * surface.a.font_scale / 10
         )
+        if surface.shell.desk.backend == "qt6":
+            from .qt_chart import put_plot
+
+            put_plot(surface, item, (x, y, w, h), max(16, size), detail)
+            return
         if item.value.lines:
             from .metric_chart import draw_metrics
 
@@ -292,41 +304,30 @@ def put_chart(surface, item, box):
     if backend == "qt6":
         from PySide6.QtCore import QSize, Qt
         from PySide6.QtGui import QIcon, QImage, QPixmap
-        from PySide6.QtWidgets import QLabel, QPushButton
+        from PySide6.QtWidgets import QPushButton
 
+        # Charts are native widgets above. Only the round step buttons use icons.
         if c is None:
-            if button:
-                c = QPushButton(surface.body)
-                c.clicked.connect(lambda: surface.invoke(key))
-                c.setCursor(Qt.PointingHandCursor)
-            else:
-                c = QLabel(surface.body)
+            c = QPushButton(surface.body)
+            c.clicked.connect(lambda: surface.invoke(key))
+            c.setCursor(Qt.PointingHandCursor)
             c.show()
         pixmap = QPixmap.fromImage(
             QImage(image.tobytes(), w * 2, h * 2, w * 6, QImage.Format_RGB888)
         )
         pixmap.setDevicePixelRatio(2)
-        if button:
-            icon = QIcon(pixmap)
-            icon.addPixmap(pixmap, QIcon.Disabled)
-            c.setEnabled(item.enabled)
-            c.setIconSize(QSize(w, h))
-            c.setIcon(icon)
-            radius = w // 2 if item.kind == "button" else 4
-            c.setStyleSheet(
-                f"QPushButton {{padding:0;border:0;background:transparent;border-radius:{radius}px}}"
-                f"QPushButton:hover,QPushButton:focus {{border:1px solid {theme.link}}}"
-            )
-        else:
-            c.setPixmap(pixmap)
+        icon = QIcon(pixmap)
+        icon.addPixmap(pixmap, QIcon.Disabled)
+        c.setEnabled(item.enabled)
+        c.setIconSize(QSize(w, h))
+        c.setIcon(icon)
+        c.setStyleSheet(
+            f"QPushButton {{padding:0;border:0;background:transparent;border-radius:{w // 2}px}}"
+            f"QPushButton:hover,QPushButton:focus {{border:1px solid {theme.link}}}"
+        )
         c.setGeometry(x, y, w, h)
         c.setAccessibleName(surface.accessible(item))
-        if item.kind == "chart":
-            from .chart_hover import qt_hover
-
-            qt_hover(c, image.info["plot_area"], theme, tip_size, pick)
-        else:
-            c.setToolTip(surface.accessible(item))
+        c.setToolTip(surface.accessible(item))
     elif backend == "tk":
         import tkinter as tk
 
