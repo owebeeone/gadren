@@ -1,5 +1,7 @@
 """Local actions require a live selection and an OS-bound target."""
 
+from __future__ import annotations
+
 import os
 import signal
 import sys
@@ -10,9 +12,12 @@ from .collector import boot_id, process_birth
 from .store import View
 
 
-def act(view: View, pid: int, birth: int, *, force=False, confirmed=False):
+def act(
+    view: View, pid: int, birth: int, *, force: bool = False, confirmed: bool = False
+) -> int | None:
     if (
         not view.live()
+        or view.sample is None
         or view.machine.host
         or not birth
         or pid <= 1
@@ -45,3 +50,4 @@ def act(view: View, pid: int, birth: int, *, force=False, confirmed=False):
             os.close(handle)
     else:
         raise NotImplementedError("no identity-bound control")
+    return None

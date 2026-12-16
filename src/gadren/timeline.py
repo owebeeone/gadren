@@ -1,10 +1,13 @@
 """Shared sample positions, with no open database handles on the UI thread."""
 
+from __future__ import annotations
+
 import threading
 import time
 from bisect import bisect_left, bisect_right, insort
 from collections import OrderedDict
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from typing import TYPE_CHECKING
 
 import msgspec
 from gyldan_core import PropertyKey
@@ -13,12 +16,25 @@ from .history import READ_ERRORS, inventory, position
 from .records import HistoryRows
 from .store import Reader, _entries, _resolve, _state, core_values, io_values, sessions
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Sequence
+    from concurrent.futures import Future
+    from pathlib import Path
+    from threading import Event
 
-def counters(io, clock, epoch):
+    from ._types import Check, Fields, Point, SearchResult, SeekPoint, SystemValues
+    from .live import Live
+    from .model import SystemIO
+    from .recording_schema import View
+
+
+def counters(io: SystemIO, clock: int, epoch: str) -> Fields:
     return {**msgspec.structs.asdict(io), "clock": clock, "epoch": epoch}
 
 
-def positions(root, host, stop):
+def positions(
+    root: Path, host: str, stop: Event
+) -> tuple[list[Point], bool, dict[str, int]]:
     points = []
     runs, skipped = inventory(root)
     ages = {
@@ -56,12 +72,17 @@ def positions(root, host, stop):
     return points, skipped, ages
 
 
-def system_values(root, requested, stop, publish):
+def system_values(
+    root: Path,
+    requested: Iterable[Point],
+    stop: Event,
+    publish: Callable[[dict[Point, SystemValues]], None],
+) -> dict[Point, SystemValues]:
     """Read published system fields only, reusing the handle for each bucket."""
-    runs = {}
+    runs: dict[str, list[Point]] = {}
     for point in requested:
         runs.setdefault(point[1], []).append(point)
-    values = {}
+    values: dict[Point, SystemValues] = {}
     last = time.monotonic()
     for name, points in runs.items():
         if stop.is_set():
@@ -75,7 +96,7 @@ def system_values(root, requested, stop, publish):
                 child = None
                 for point in points:
                     if stop.is_set():
-                        return
+                        return {}
                     stamp, _, version = point
                     index = bisect_right(bounds, version) - 1
                     if index < 0 or version > state.version:
@@ -120,19 +141,19 @@ def system_values(root, requested, stop, publish):
 class Timeline:
     """Share the timeline and a small window of immutable live rows across tabs."""
 
-    def __init__(self, root, refresh):
+    def __init__(self, root: Path, refresh: Check) -> None:
         self.root, self.refresh = root, refresh
         self.lock = threading.Lock()
-        self.recent = OrderedDict()
-        self.system = {}
+        self.recent: OrderedDict[Point, View] = OrderedDict()
+        self.system: dict[Point, SystemValues | None] = {}
         self.fetching = False
-        self.points = []
-        self.ages = {}
+        self.points: list[Point] = []
+        self.ages: dict[str, int] = {}
         self.ready = self.skipped = False
-        self.stop = None
-        self.last = None
+        self.stop: Event | None = None
+        self.last: View | None = None
 
-    def close(self):
+    def close(self) -> None:
         with self.lock:
             if self.stop:
                 self.stop.set()
@@ -144,7 +165,8 @@ class Timeline:
             self.last = self.stop = None
             self.ready = False
 
-    def observe(self, view):
+    def observe(self, view: View) -> None:
+        assert view.sample is not None
         with self.lock:
             point = position(view)
             if (
@@ -204,7 +226,7 @@ class Timeline:
                         if p[1] not in self.ages or p[0] + self.ages[p[1]] > now
                     }
 
-    def _load(self, host, stop):
+    def _load(self, host: str, stop: Event) -> None:
         try:
             points, skipped, ages = positions(self.root, host, stop)
         except Exception:  # noqa: BLE001 - keep live samples available on index failure
@@ -217,7 +239,9 @@ class Timeline:
             self.skipped, self.ready = skipped, True
         self.refresh()
 
-    def window(self, view, seconds, *, cores=False, io=False):
+    def window(
+        self, view: View, seconds: int, *, cores: bool = False, io: bool = False
+    ) -> tuple[Sequence[tuple[Point, SystemValues]], str, tuple[int, int] | None]:
         """Return time-ordered observations ending at the graph slider position."""
         end = position(view)
         with self.lock:
@@ -247,6 +271,7 @@ class Timeline:
                         (cpu, total, available, key == end and view.gap, None, None),
                     )
             sample = view.sample
+            assert sample is not None
             self.system[end] = (
                 sample.cpu,
                 sample.total,
@@ -259,8 +284,8 @@ class Timeline:
                 p
                 for p in points
                 if p not in self.system
-                or (cores and self.system[p] is not None and self.system[p][4] is None)
-                or (io and self.system[p] is not None and self.system[p][5] is None)
+                or (cores and (data := self.system[p]) is not None and data[4] is None)
+                or (io and (data := self.system[p]) is not None and data[5] is None)
             ]
             if missing and self.ready and not self.fetching:
                 self.fetching = True
@@ -295,8 +320,8 @@ class Timeline:
                 status = "Partial history"
             return rows, status, progress
 
-    def _fetch(self, missing, stop):
-        def publish(batch):
+    def _fetch(self, missing: list[Point], stop: Event) -> None:
+        def publish(batch: dict[Point, SystemValues]) -> None:
             with self.lock:
                 if stop.is_set():
                     return
@@ -315,24 +340,24 @@ class Timeline:
                     self.system[p] = values[p]
                 elif p not in self.system:
                     self.system[p] = None
-                elif self.system[p] and self.system[p][4] is None:
-                    self.system[p] = (*self.system[p][:4], (), {})
+                elif (data := self.system[p]) and data[4] is None:
+                    self.system[p] = (*data[:4], (), {})
                     self.skipped = True
             self.fetching = False
         self.refresh()
 
-    def scale(self, tip, selected):
+    def scale(self, tip: Point, selected: Point | None) -> tuple[int, int]:
         with self.lock:
             end = bisect_right(self.points, tip)
             back = max(0, end - bisect_right(self.points, selected)) if selected else 0
             return max(0, end - 1), back
 
-    def target(self, tip, back):
+    def target(self, tip: Point, back: int) -> Point | None:
         with self.lock:
             index = bisect_right(self.points, tip) - 1 - back
             return self.points[index] if index >= 0 else None
 
-    def cached(self, point):
+    def cached(self, point: Point) -> View | None:
         with self.lock:
             return self.recent.get(point)
 
@@ -340,33 +365,41 @@ class Timeline:
 class HistoryWorker:
     """One running request and at most one queued destination for a panel."""
 
-    def __init__(self, source, deliver, *, system_only=False):
+    def __init__(
+        self,
+        source: Live,
+        deliver: Callable[[Future[SearchResult]], None],
+        *,
+        system_only: bool = False,
+    ) -> None:
         self.system_only = system_only
         self.source, self.deliver = source, deliver
         self.pool = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="gadren-history"
         )
         self.rows = HistoryRows()
-        self.pending = self.stop = None
+        self.pending: Future[SearchResult] | None = None
+        self.stop: Event | None = None
 
-    def cancel(self):
+    def cancel(self) -> None:
         if self.stop:
             self.stop.set()
+            assert self.pending is not None
             self.pending.cancel()
             self.stop = self.pending = None
 
-    def close(self):
+    def close(self) -> None:
         self.cancel()
         self.pool.shutdown(wait=False, cancel_futures=True)
 
-    def submit(self, point):
+    def submit(self, point: SeekPoint) -> None:
         self.cancel()
         self.stop = threading.Event()
         self.pending = self.pool.submit(self._read, self.stop, point)
         self.pending.add_done_callback(self.deliver)
 
-    def _read(self, stop, point):
-        def check():
+    def _read(self, stop: Event, point: SeekPoint) -> SearchResult:
+        def check() -> None:
             if stop.is_set():
                 raise CancelledError
 
@@ -386,7 +419,9 @@ class HistoryWorker:
                 at=version,
                 system_only=self.system_only,
                 history=self.rows,
-                reuse=self.source.timeline.cached(point),
+                reuse=self.source.timeline.cached((point[0], recording, version))
+                if point[0] is not None
+                else None,
                 check=check,
             )
         return (result if result.sample else None), self.source.timeline.skipped

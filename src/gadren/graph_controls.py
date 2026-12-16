@@ -1,6 +1,9 @@
 """Shared chart links, metric choices and sample navigation."""
 
+from __future__ import annotations
+
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from gryth import ToolLink
 from pyrolyze.desktop import PanelItem as Item
@@ -10,9 +13,18 @@ from .metric_chart import NAMES
 from .model import SystemIO
 from .panel_state import CORES, CPU, LIST, WINDOWS, _state
 
+if TYPE_CHECKING:
+    from gryth_pyrolyze.binding import Binding
 
-def _series(v, metric):
+    from ._types import Point
+    from .live import Live
+    from .panel_state import State
+    from .recording_schema import View
+
+
+def _series(v: View, metric: str) -> Series:
     sample = v.sample
+    assert sample is not None
     trend = v.trend or (
         (v.version, v.received, sample.cpu, sample.total, sample.available),
     )
@@ -22,14 +34,14 @@ def _series(v, metric):
     return Series(times, tuple(p[3] - p[4] for p in trend), sample.total, "GiB")
 
 
-def _graph_link(metric, source, view, origin):
+def _graph_link(metric: str, source: Live, view: View, origin: int) -> ToolLink:
     params = {"recording": source.name, "origin": origin}
     if view.offset:
         params.update(history_recording=view.recording, version=view.version)
     return ToolLink(metric, params)
 
 
-def _open_sample(tab, source, point):
+def _open_sample(tab: Binding, source: Live, point: Point) -> None:
     desk = tab.desk
     # A graph can outlive its originating list. Only reuse a tab on this feed.
     candidates = [
@@ -52,7 +64,15 @@ def _open_sample(tab, source, point):
             break
 
 
-def _metric_items(tab, state, items, lines, title, status="", system=False):
+def _metric_items(
+    tab: Binding,
+    state: State,
+    items: list[Item],
+    lines: dict[str, Series],
+    title: str,
+    status: str = "",
+    system: bool = False,
+) -> list[Item]:
     selected = tuple((key, lines[key]) for key in state.metrics if key in lines)
     series = replace(selected[0][1], lines=selected)
     items.append(Item("metric", "heading", title, row="metric", weight=2))

@@ -1,11 +1,20 @@
 """A machine's timeline uses receipt time across independent Gyldan recordings."""
 
+from __future__ import annotations
+
 import time
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import msgspec
 
 from .store import Machine, Reader, State, fresh, sessions
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from ._types import Check, Point, SearchResult
+    from .recording_schema import View
+    from .records import HistoryRows
 
 READ_ERRORS = (
     OSError,
@@ -22,12 +31,12 @@ class Recording(NamedTuple):
     machine: Machine
     state: State
 
-    def live(self, now):
+    def live(self, now: float) -> bool:
         return bool(self.state.version) and fresh(
             self.machine, self.state.status, self.state.received, now
         )
 
-    def rank(self, now):
+    def rank(self, now: float) -> tuple[bool, bool, float, float, str]:
         # A newly created or abandoned recording must not displace a live one.
         retained = bool(self.state.version) and (
             not self.machine.age or now - self.state.received < self.machine.age
@@ -41,7 +50,7 @@ class Recording(NamedTuple):
         )
 
 
-def inventory(root):
+def inventory(root: Path) -> tuple[list[Recording], bool]:
     """Read only metadata. A damaged recording must not hide healthy peers."""
     runs = []
     unavailable = False
@@ -54,11 +63,18 @@ def inventory(root):
     return runs, unavailable
 
 
-def position(view):
+def position(view: View) -> Point:
     return view.received, view.recording, view.version
 
 
-def query(root, current, *, until=None, history=None, check=lambda: None):
+def query(
+    root: Path,
+    current: View,
+    *,
+    until: float | None = None,
+    history: HistoryRows | None = None,
+    check: Check = lambda: None,
+) -> SearchResult:
     """Step back one observation, or seek to the end of a local clock second."""
     now = time.time()
     cursor = position(current) if until is None else (until + 1, "", 0)
@@ -72,6 +88,7 @@ def query(root, current, *, until=None, history=None, check=lambda: None):
             break
         try:
             with Reader(root, run.name, charts=history is not None) as reader:
+                candidate: View | None
                 if until is None and run.name == current.recording:
                     # Within a run the previous pointer is exact and constant cost.
                     candidate = reader.read(

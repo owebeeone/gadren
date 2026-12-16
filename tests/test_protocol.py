@@ -1,5 +1,7 @@
 """End-to-end TAUT stream, including the design's worked example."""
 
+from __future__ import annotations
+
 import io
 
 import pytest
@@ -8,7 +10,7 @@ from gadren.model import Row, Snapshot, SystemIO, difference, reduce_batch
 from gadren.protocol import receive, send
 
 
-def test_worked_stream():
+def test_worked_stream() -> None:
     a = Row(42, 1, "A", rss=20)
     c = Row(51, 2, "C")
     d = Row(42, 3, "D")
@@ -62,7 +64,7 @@ def test_worked_stream():
         reduce_batch(snapshots[1], batch.copy(epoch="other"))
 
 
-def test_unreadable_identity_never_sticks():
+def test_unreadable_identity_never_sticks() -> None:
     old = None
     for seq, birth in enumerate((3, 0, 0, 5)):
         new = Snapshot("a", seq, seq + 1, 5, 10, 2, {5: Row(5, birth, "X")})
@@ -73,12 +75,12 @@ def test_unreadable_identity_never_sticks():
 
 
 @pytest.mark.parametrize("data", [b"\xff" * 4, b"\0" * 4, b"\x02\0\0\0\xff\0"])
-def test_bad_wire(data):
+def test_bad_wire(data: bytes) -> None:
     with pytest.raises(ValueError):
         receive(io.BytesIO(data))
 
 
-def test_incompatible_start_and_missing_part():
+def test_incompatible_start_and_missing_part() -> None:
     from gadren import protocol
 
     buf = io.BytesIO()

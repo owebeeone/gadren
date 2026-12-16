@@ -1,4 +1,6 @@
-"""Trusted Gryth tool factories. All providers receive the same components."""
+"""Trusted Gryth tool factories for the Qt 6 desktop."""
+
+from __future__ import annotations
 
 import asyncio
 import json
@@ -9,11 +11,12 @@ from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 
 from grip_core import create_atom_value_tap as atom
 from gryth import LinkField, Plugin, Tool, ToolLink
 from gryth_pyrolyze import Desktop, Navigation
-from gryth_pyrolyze.components import all_views, settings_plugin
+from gryth_pyrolyze.components import settings_plugin
 from pyrolyze.magic_tabs import PaneGroup
 
 from .live import Live
@@ -24,8 +27,24 @@ from .store import default_store, sessions
 from .timeline import HistoryWorker
 from .views import Machines, ProcessInspector, ProcessList, SystemGraph
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator
+    from concurrent.futures import Future
+    from typing import Any
 
-def _taps(source, seed, *, system_only=False):
+    from grip_core.core.interfaces import Tap
+    from gryth import Keys
+    from gryth_pyrolyze.binding import Seed
+    from pyrolyze.magic_tabs import Applied, Rejected
+
+    from ._types import LiveUpdate, SearchResult
+
+type PluginFactory = Callable[[Keys], Plugin]
+
+
+def _taps(
+    source: Live | Sources, seed: Seed, *, system_only: bool = False
+) -> tuple[Tap, ...]:
     name = seed.params.get("recording")
     if isinstance(source, Sources):
         source = source.resolve(name)
@@ -33,15 +52,15 @@ def _taps(source, seed, *, system_only=False):
         raise ValueError("Unknown recording.")
     state = State(source)
     frame = atom(seed.keys.key("gadren.frame"), initial=0)
-    pending = []
+    pending: list[LiveUpdate] = []
     lock = threading.Lock()
 
-    def refresh():
+    def refresh() -> None:
         state.revision += 1
         frame.set(state.revision)
 
-    def complete(future):
-        if future is state.worker.pending:
+    def complete(future: Future[SearchResult]) -> None:
+        if state.worker and future is state.worker.pending:
             state.finish(future)
             refresh()
 
@@ -53,7 +72,7 @@ def _taps(source, seed, *, system_only=False):
         state.trend = ProcessTrend(state.worker, seed.ui_guard, refresh)
         seed.cleanup(state.trend.cancel)
 
-    def update():
+    def update() -> None:
         with lock:
             value = pending.pop()
         if (
@@ -69,7 +88,7 @@ def _taps(source, seed, *, system_only=False):
 
     post = seed.ui_guard(update)
 
-    def deliver(value):
+    def deliver(value: LiveUpdate) -> None:
         # Reader.watch has already applied all deltas. Keep one complete redraw.
         with lock:
             if pending:
@@ -83,7 +102,7 @@ def _taps(source, seed, *, system_only=False):
     return (frame, atom(seed.keys.key("gadren.panel"), initial=state))
 
 
-def _default():
+def _default() -> Live:
     root = default_store()
     available = sessions(root)
     if not available:
@@ -91,10 +110,10 @@ def _default():
     return Live(root, available[0])
 
 
-def processes(keys, *, source=None):
+def processes(keys: Keys, *, source: Live | Sources | None = None) -> Plugin:
     tool = Tool(
         "Process List",
-        views=all_views(ProcessList),
+        views={"qt6": ProcessList},
         link_fields=(
             LinkField(
                 "recording", keys.key("gadren.recording"), lambda v: isinstance(v, str)
@@ -105,9 +124,13 @@ def processes(keys, *, source=None):
     return Plugin(keys.plugin("gadren.processes"), tools={LIST: tool})
 
 
-def _process_fields(keys):
+def _has_type(expected: type) -> Callable[[object], bool]:
+    return lambda value: type(value) is expected
+
+
+def _process_fields(keys: Keys) -> tuple[LinkField, ...]:
     return tuple(
-        LinkField(k, keys.key("gadren." + k), lambda v, t=t: type(v) is t)
+        LinkField(k, keys.key("gadren." + k), _has_type(t))
         for k, t in (
             ("origin", int),
             ("pid", int),
@@ -121,33 +144,35 @@ def _process_fields(keys):
     )
 
 
-def graph(keys, *, source=None):
-    def taps(seed):
+def graph(keys: Keys, *, source: Live | Sources | None = None) -> Plugin:
+    def taps(seed: Seed) -> tuple[Tap, ...]:
         return _taps(source or _default(), seed, system_only="pid" not in seed.params)
 
     tool = Tool(
         "Graph",
-        views=all_views(SystemGraph),
+        views={"qt6": SystemGraph},
         link_fields=_process_fields(keys),
         tab_taps=taps,
     )
     return Plugin(keys.plugin(GRAPH), tools={GRAPH: tool})
 
 
-def inspector(keys, *, source=None):
+def inspector(keys: Keys, *, source: Live | Sources | None = None) -> Plugin:
     fields = _process_fields(keys)
     tool = Tool(
         "Process Inspector",
-        views=all_views(ProcessInspector),
+        views={"qt6": ProcessInspector},
         link_fields=fields,
         tab_taps=partial(_taps, source or _default()),
     )
     return Plugin(keys.plugin("gadren.inspector"), tools={INSPECT: tool})
 
 
-def _system_graph(keys, source, metric, label):
+def _system_graph(
+    keys: Keys, source: Live | Sources | None, metric: str, label: str
+) -> Plugin:
     fields = tuple(
-        LinkField(k, keys.key("gadren." + k), lambda v, t=t: type(v) is t)
+        LinkField(k, keys.key("gadren." + k), _has_type(t))
         for k, t in (
             ("recording", str),
             ("history_recording", str),
@@ -157,30 +182,30 @@ def _system_graph(keys, source, metric, label):
     )
     tool = Tool(
         label,
-        views=all_views(SystemGraph),
+        views={"qt6": SystemGraph},
         link_fields=fields,
         tab_taps=partial(_taps, source or _default(), system_only=True),
     )
     return Plugin(keys.plugin(metric), tools={metric: tool})
 
 
-def system_cpu(keys, *, source=None):
+def system_cpu(keys: Keys, *, source: Live | Sources | None = None) -> Plugin:
     return _system_graph(keys, source, CPU, "System CPU")
 
 
-def cpu_cores(keys, *, source=None):
+def cpu_cores(keys: Keys, *, source: Live | Sources | None = None) -> Plugin:
     return _system_graph(keys, source, CORES, "CPU Cores")
 
 
-def memory_usage(keys, *, source=None):
+def memory_usage(keys: Keys, *, source: Live | Sources | None = None) -> Plugin:
     return _system_graph(keys, source, MEMORY, "Memory in use")
 
 
-def machines(keys, *, sources):
-    def taps(seed):
+def machines(keys: Keys, *, sources: Sources) -> Plugin:
+    def taps(seed: Seed) -> tuple[Tap, ...]:
         return (atom(keys.key("gadren.machines"), initial=MachinePanel(sources)),)
 
-    tool = Tool("Machines", views=all_views(Machines), tab_taps=taps)
+    tool = Tool("Machines", views={"qt6": Machines}, tab_taps=taps)
     return Plugin(keys.plugin("gadren.machines"), tools={MACHINES: tool})
 
 
@@ -189,7 +214,7 @@ class TaskDesktop(Desktop):
 
     preferences = None
 
-    def load_preferences(self, path):
+    def load_preferences(self, path: Path) -> None:
         self.preferences = path
         try:
             saved = json.loads(path.read_text(encoding="utf-8"))
@@ -199,7 +224,7 @@ class TaskDesktop(Desktop):
         except (OSError, TypeError, ValueError):
             self.error("load", "appearance")
 
-    def update_appearance(self, **changes):
+    def update_appearance(self, **changes: Any) -> bool:
         previous = self.appearance.get()
         accepted = super().update_appearance(**changes)
         path = self.preferences
@@ -223,7 +248,9 @@ class TaskDesktop(Desktop):
                 self.error("save", "appearance")
         return accepted
 
-    def open(self, link, *, region=None, _wired=False):
+    def open(
+        self, link: ToolLink, *, region: str | None = None, _wired: bool = False
+    ) -> Applied | Rejected:
         if region is None and link.tool_id == LIST:
             lists = [
                 tab.id
@@ -241,11 +268,18 @@ class TaskDesktop(Desktop):
 
 
 @contextmanager
-def mounted(root, name, backend, plugins=(), *, view_only=False, preferences=None):
+def mounted(
+    root: Path,
+    name: str,
+    plugins: Iterable[PluginFactory] = (),
+    *,
+    view_only: bool = False,
+    preferences: Path | None = None,
+) -> Iterator[tuple[TaskDesktop, Any, Live]]:
     source = Live(root, name)
     sources = Sources(source, view_only)
     desk = TaskDesktop(
-        backend=backend,
+        backend="qt6",
         layout="main",
         navigation=Navigation("Gadren", menu_only=True),
         lazy_panes={
@@ -281,11 +315,17 @@ def mounted(root, name, backend, plugins=(), *, view_only=False, preferences=Non
             sources.close()
 
 
-def run(root, name, backend, *, seconds=None, plugins=(), view_only=False):
+def run(
+    root: Path,
+    name: str,
+    *,
+    seconds: float | None = None,
+    plugins: Iterable[PluginFactory] = (),
+    view_only: bool = False,
+) -> int:
     with mounted(
         root,
         name,
-        backend,
         plugins,
         view_only=view_only,
         preferences=Path.home() / ".gadren" / "appearance.json",

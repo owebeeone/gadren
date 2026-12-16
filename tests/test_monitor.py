@@ -1,15 +1,24 @@
+from __future__ import annotations
+
 import os
 import shutil
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 
 import pytest
 
 from gadren.store import Reader, sessions
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from pytest import MonkeyPatch
+
 
 @pytest.mark.parametrize("remote", [False, True])
-def test_installed_monitor(tmp_path, remote):
+def test_installed_monitor(tmp_path: Path, remote: bool) -> None:
     root = tmp_path / "data"
     args = [
         "gadren",
@@ -27,9 +36,11 @@ def test_installed_monitor(tmp_path, remote):
         if os.name == "nt":
             pytest.skip("POSIX SSH stand-in")
         ssh = tmp_path / "ssh"
+        shell = shutil.which("sh")
+        assert shell is not None
         ssh.write_text(
             "#!"
-            + shutil.which("sh")
+            + shell
             + '\nfor last do :; done\n[ "$last" = "gadren collect --protocol 2" ] || exit 43\nexec gadren collect --protocol 2\n'
         )
         ssh.chmod(0o700)
@@ -42,6 +53,7 @@ def test_installed_monitor(tmp_path, remote):
     with Reader(root, sessions(root)[0]) as reader:
         v = reader.read()
         assert v.status == "stopped"
+        assert v.sample is not None
         assert len(v.sample.rows) > 0 and v.sample.seq == 2
         assert v.sample.cpu_per_core
         assert any(p.ppid is not None for p in v.sample.rows.values())
@@ -49,12 +61,13 @@ def test_installed_monitor(tmp_path, remote):
             assert any(p.pgid is not None for p in v.sample.rows.values())
         assert all(0 <= value <= 100 for value in v.sample.cpu_per_core)
         first = reader.read(2).sample
+        assert first is not None
         assert first.seq == 0 and first.cpu_per_core
         assert not any(row.sealed for row in v.sample.rows.values())
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX SSH stand-in")
-def test_lost_batch_and_fresh_epoch(tmp_path, monkeypatch):
+def test_lost_batch_and_fresh_epoch(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     from gadren.feed import Monitor
     from gadren.store import Machine
 
@@ -90,21 +103,23 @@ if epoch=='first':
         assert not monitor.thread.is_alive() and monitor.error is None
         with Reader(monitor.root, name) as reader:
             v = reader.read()
+            assert v.sample is not None
             assert v.sample.epoch == "second" and v.gap and v.gaps == 1
-            assert reader.read(1).sample.epoch == "first"
+            previous = reader.read(1).sample
+            assert previous is not None and previous.epoch == "first"
             assert not v.exits and not reader.read(2).sample
     finally:
         monitor.close()
 
 
-def test_cli_monitor_ownership(monkeypatch, tmp_path):
+def test_cli_monitor_ownership(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
     import sys
 
     from gadren import cli, desktop
 
-    starts = []
+    starts: list[str] = []
 
-    def viewer(root, name, backend, plugins, view_only):
+    def viewer(root: Path, name: str, plugins: Sequence[str], view_only: bool) -> int:
         assert view_only == bool(starts)
         with Reader(root, name) as reader:
             starts.append(reader.read().status)
@@ -123,7 +138,7 @@ def test_cli_monitor_ownership(monkeypatch, tmp_path):
     assert starts[-1] == "stopped"
 
 
-def test_reuse_machine(tmp_path):
+def test_reuse_machine(tmp_path: Path) -> None:
     from gadren.store import Machine, Recorder
 
     with Recorder(

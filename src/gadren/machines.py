@@ -1,8 +1,11 @@
 """Saved Machine records and explicitly owned monitors for the Gadren desktop."""
 
+from __future__ import annotations
+
 import time
 import uuid
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import msgspec
 from gryth import ToolLink
@@ -16,18 +19,27 @@ from .records import set_changes
 from .remote import check_id
 from .store import MACHINE_FIELDS, Catalog, Machine, sessions
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from pathlib import Path
+
+    from gryth_pyrolyze.binding import Binding
+
+    from ._types import Fields
+    from .history import Recording
+
 MACHINES = "gadren.tasks.machines"
 # Configuration has its own writer in the same Gyldan catalog. It never edits
 # a running monitor's recording or appears in the recording inventory.
 BOOK = "gadren_machines"
 
 
-def _machine(record):
+def _machine(record: Fields) -> Machine | None:
     fields = record["properties"]
     return Machine(**fields) if fields.get("machine_id") else None
 
 
-def saved(root):
+def saved(root: Path) -> dict[str, Machine]:
     catalog = Catalog(root)
     if not any(d.name == BOOK for d in catalog.databases()):
         return {}
@@ -39,7 +51,9 @@ def saved(root):
         }
 
 
-def save(root, key, previous, machine):
+def save(
+    root: Path, key: str, previous: Machine | None, machine: Machine | None
+) -> None:
     catalog = Catalog(root)
     exists = any(d.name == BOOK for d in catalog.databases())
     if key and not exists:
@@ -67,14 +81,14 @@ def save(root, key, previous, machine):
 
 
 class Sources:
-    def __init__(self, default, view_only):
+    def __init__(self, default: Live, view_only: bool) -> None:
         self.default = default
         self.root = default.root
         self.view_only = view_only
         self.feeds = {default.name: default}
-        self.owned = {}
+        self.owned: dict[str, Monitor] = {}
 
-    def resolve(self, name):
+    def resolve(self, name: str | None) -> Live:
         if not name:
             return self.default
         if name not in self.feeds:
@@ -83,7 +97,7 @@ class Sources:
             self.feeds[name] = Live(self.root, name)
         return self.feeds[name]
 
-    def start(self, key, machine):
+    def start(self, key: str, machine: Machine) -> None:
         if self.view_only or saved(self.root).get(key) != machine:
             raise ValueError("Refresh the connection before starting.")
         if key in self.owned and self.owned[key].thread.is_alive():
@@ -98,10 +112,10 @@ class Sources:
         monitor.start()
         self.owned[key] = monitor
 
-    def stop(self, key):
+    def stop(self, key: str) -> None:
         self.owned.pop(key).close()
 
-    def close(self):
+    def close(self) -> None:
         for monitor in self.owned.values():
             monitor.stop.set()
         for monitor in self.owned.values():
@@ -118,7 +132,7 @@ class Editor:
     interval: str
     metrics: bool
 
-    def machine(self):
+    def machine(self) -> Machine:
         m = self.original
         host = destination(self.host.strip()) if self.host.strip() else ""
         env = self.environment.strip()
@@ -144,15 +158,15 @@ class Editor:
 
 
 class MachinePanel:
-    def __init__(self, sources):
+    def __init__(self, sources: Sources) -> None:
         self.sources = sources
-        self.editor = None
+        self.editor: Editor | None = None
         self.notice = ""
-        self.profiles = {}
-        self.recordings = []
+        self.profiles: dict[str, Machine] = {}
+        self.recordings: list[Recording] = []
         self.refresh()
 
-    def refresh(self):
+    def refresh(self) -> None:
         self.notice = ""
         self.recordings = []
         self.profiles = {}
@@ -165,7 +179,7 @@ class MachinePanel:
             self.notice = "Cannot read the machine catalog."
         self.refreshed = time.time()
 
-    def open_machine(self, tab, host):
+    def open_machine(self, tab: Binding, host: str) -> None:
         # Resolve again on activation. Another monitor may have started after
         # the panel opened. Never substitute the default machine on failure.
         self.refresh()
@@ -179,7 +193,7 @@ class MachinePanel:
         else:
             self.notice = "No recording available for this machine."
 
-    def edit(self, key="", machine=None):
+    def edit(self, key: str = "", machine: Machine | None = None) -> None:
         self.notice = ""
         if machine is None:
             machine = Machine(metrics_only=True)
@@ -192,7 +206,7 @@ class MachinePanel:
             machine.metrics_only,
         )
 
-    def apply(self, operation, *args):
+    def apply(self, operation: Callable[..., None], *args: object) -> None:
         if self.sources.view_only:
             return
         try:
@@ -205,13 +219,14 @@ class MachinePanel:
             self.editor = None
             self.refresh()
 
-    def persist(self, remove=False):
+    def persist(self, remove: bool = False) -> None:
         e = self.editor
+        assert e is not None
         if (remove and not e.key) or e.key in self.sources.owned:
             raise ValueError("Stop the monitor before changing the connection.")
         save(self.sources.root, e.key, e.original, None if remove else e.machine())
 
-    def form(self, tab):
+    def form(self, tab: Binding) -> Iterator[Item]:
         if self.notice:
             yield Item("machine-notice", "hint", self.notice)
         if self.editor:
@@ -267,17 +282,17 @@ class MachinePanel:
             yield Item("viewer", "hint", "View only · choose a machine below.")
         # Profiles and monitor launches get distinct IDs. The local machine
         # and each exact SSH destination get one list, regardless of profile.
-        groups = {}
+        groups: dict[str, list[tuple[str, Machine]]] = {}
         for key, machine in self.profiles.items():
             groups.setdefault(machine.host, []).append((key, machine))
-        latest = {}
-        for run in self.recordings:
-            host = run.machine.host
+        latest: dict[str, Recording] = {}
+        for candidate in self.recordings:
+            host = candidate.machine.host
             groups.setdefault(host, [])
-            if host not in latest or run.rank(self.refreshed) > latest[host].rank(
+            if host not in latest or candidate.rank(self.refreshed) > latest[host].rank(
                 self.refreshed
             ):
-                latest[host] = run
+                latest[host] = candidate
         for index, host in enumerate(sorted(groups)):
             yield Item(f"host-{index}", "heading", host_label(host))
             run = latest.get(host)
@@ -307,7 +322,7 @@ class MachinePanel:
             for key, machine in groups[host]:
                 yield from self.profile_controls(key, machine)
 
-    def profile_controls(self, key, m):
+    def profile_controls(self, key: str, m: Machine) -> Iterator[Item]:
         readonly = self.sources.view_only
         info = "Metrics only" if m.metrics_only else "Encrypted details"
         yield Item(
@@ -341,10 +356,10 @@ class MachinePanel:
                 row=key,
             )
 
-    def cancel(self):
+    def cancel(self) -> None:
         self.editor = None
         self.notice = ""
 
 
-def machines_form(tab):
+def machines_form(tab: Binding) -> list[Item]:
     return list(tab.read(tab.keys.key("gadren.machines")).form(tab))

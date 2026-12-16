@@ -1,7 +1,11 @@
 """Read retained recordings and follow committed directory changes."""
 
+from __future__ import annotations
+
+import sys
 import time
 from contextlib import AbstractContextManager, aclosing
+from typing import TYPE_CHECKING
 
 import msgspec
 from gyldan_core import graph
@@ -24,31 +28,48 @@ from .records import (
     read_namespaces,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+    from pathlib import Path
 
-class Reader(AbstractContextManager):
+    from gyldan_shared import CoreHandle
+
+    from ._types import Check, Fields, Point, TrendPoint
+    from .model import Row
+    from .recording_schema import Bucket, Machine, State
+
+
+class Reader(AbstractContextManager["Reader"]):
     """Resolve visibility on every request. Published samples never mutate."""
 
-    def __init__(self, root, name, *, charts=False):
+    def __init__(self, root: Path, name: str, *, charts: bool = False) -> None:
         self.charts = charts
         self.name = name
         self.catalog = Catalog(root)
         self.db = self.catalog.open(name=name, read_only=True)
         self.h = self.db.get_handle("main")
         self.session = self.h.records("Session")[0]["id"]
-        self.data = None
-        self.cached_handle = None
-        self.sample = None
+        self.data: CoreHandle | None = None
+        self.cached_handle: str | None = None
+        self.sample: str | None = None
         self.machine_id = self.h.records("Machine")[0]["id"]
         self.processes = ProcessView()
-        self.cached = None
+        self.cached: View | None = None
 
-    def metadata(self):
+    def metadata(self) -> tuple[Machine, State]:
         head = self.h.snapshot(committed=True)
         state = _state(head, self.session)
         machine = machine_record(head, self.machine_id)
         return machine, state
 
-    def before(self, cursor, now, *, history=None, check=lambda: None):
+    def before(
+        self,
+        cursor: Point,
+        now: float,
+        *,
+        history: HistoryRows | None = None,
+        check: Check = lambda: None,
+    ) -> View | None:
         """Find a retained sample before (receipt time, recording, version)."""
         machine, state = self.metadata()
         if not state.version or not state.buckets:
@@ -74,11 +95,14 @@ class Reader(AbstractContextManager):
             return result
         return None
 
-    def _snapshot(self, head, state, version):
+    def _snapshot(
+        self, head: CoreHandle, state: State, version: int
+    ) -> tuple[CoreHandle, str, str]:
         # Resolve the cursor from main, never from a child's unpublished tip.
         if not state.directory:
             if self.sample is None:
                 self.sample = head.records("Sample")[0]["id"]
+            assert self.sample is not None
             return (
                 (head if version == state.version else self.h.at(version)),
                 self.sample,
@@ -99,7 +123,17 @@ class Reader(AbstractContextManager):
             fixed = self.data.at(cursor.child_change)
         return fixed, bucket.sample, bucket.handle
 
-    def _trend(self, head, state, handles, version, entry, cutoff, reuse, check):
+    def _trend(
+        self,
+        head: CoreHandle,
+        state: State,
+        handles: set[str],
+        version: int,
+        entry: Fields,
+        cutoff: float,
+        reuse: View | None,
+        check: Check,
+    ) -> tuple[TrendPoint, ...]:
         """Return up to 60 contiguous system observations ending at the selected sample."""
         previous = entry["previous"]
         point = (
@@ -114,7 +148,7 @@ class Reader(AbstractContextManager):
 
         # A live tick normally only appends a single point. Check visibility
         # against today's directory even for previously observed samples.
-        def bucket_at(value):
+        def bucket_at(value: int) -> Bucket | None:
             return next((b for b in reversed(state.buckets) if value >= b.first), None)
 
         points = [point]
@@ -129,7 +163,7 @@ class Reader(AbstractContextManager):
             bucket = bucket_at(previous)
             if bucket is None or bucket.handle not in handles:
                 break
-            if previous in cache:
+            if reuse is not None and previous in cache:
                 for prior in reversed(reuse.trend):
                     if prior[0] > previous:
                         continue
@@ -173,15 +207,15 @@ class Reader(AbstractContextManager):
 
     def read(
         self,
-        offset=0,
-        now=None,
+        offset: int = 0,
+        now: float | None = None,
         *,
-        at=None,
-        history=None,
-        reuse=None,
-        system_only=False,
-        check=lambda: None,
-    ):
+        at: int | None = None,
+        history: HistoryRows | None = None,
+        reuse: View | None = None,
+        system_only: bool = False,
+        check: Check = lambda: None,
+    ) -> View:
         now = time.time() if now is None else now
         head = self.h.snapshot(committed=True)
         state = _state(head, self.session)
@@ -248,10 +282,12 @@ class Reader(AbstractContextManager):
             )
             exits = local.exits.copy()
         elif latest and self.cached and version == self.cached.version:
+            assert self.cached.sample is not None
             sample, exits = self.cached.sample, self.cached.exits
         else:
             if system_only:
-                rows, exits = {}, {}
+                rows: dict[int, Row] = {}
+                exits = {}
             elif latest:
                 rows, exits = self.processes.read(fixed, version)
             else:
@@ -271,7 +307,7 @@ class Reader(AbstractContextManager):
                 read_namespaces(fixed, rows, entry["boot"]),
                 io_values(entry),
             )
-        trend = ()
+        trend: tuple[TrendPoint, ...] = ()
         if self.charts and state.directory:
             trend = self._trend(
                 head,
@@ -307,7 +343,7 @@ class Reader(AbstractContextManager):
             self.cached = result
         return result
 
-    async def watch(self):
+    async def watch(self) -> AsyncGenerator[View, None]:
         rules = [graph.Rule("session", graph.Scan("Session"))]
         if self.metadata()[1].directory:
             rules.append(graph.Rule("directory", graph.Scan("Folder")))
@@ -319,20 +355,19 @@ class Reader(AbstractContextManager):
             async for _ in events:
                 yield self.read()
 
-    def __exit__(self, *args):
+    def __exit__(self, *args: object) -> None:
         self.db.close()
 
 
-def usage(root, name):
+def usage(root: Path, name: str) -> str:
     """Report retained payload separately from the current filesystem footprint."""
     with Reader(root, name) as reader:
         view = reader.read()
     files = [f.stat() for f in (root / ".gyldan").glob(name + ".*") if f.is_file()]
-    allocated = (
-        sum(s.st_blocks * 512 for s in files)
-        if files and hasattr(files[0], "st_blocks")
-        else "unknown"
-    )
+    allocated: int | str = "unknown"
+    if sys.platform != "win32":
+        if files and hasattr(files[0], "st_blocks"):
+            allocated = sum(s.st_blocks * 512 for s in files)
     return (
         f"host={view.machine.host or 'local'} status={view.status} "
         f"retained={view.logical} files={sum(s.st_size for s in files)} allocated={allocated}"

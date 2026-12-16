@@ -1,18 +1,44 @@
 """Keep the system chart grid in Qt and paint only the variable data over it."""
 
+from __future__ import annotations
+
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QPushButton, QWidget
 
-from .chart import _clock, plot
-from .chart_hover import qt_hover
+from .chart import Series, _clock, plot
+from .chart_hover import Hover
 from .core_chart import CoreAreas, core_plot
 from .metric_chart import MetricAreas, colour, draw_metrics
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+    from typing import Any
 
-def _trace(painter, area, values, fractions, cuts, ink, width, radius, *, limit=None):
+    from gryth_pyrolyze.appearance import Theme
+    from pyrolyze.desktop import PanelItem as Item
+    from PySide6.QtGui import QPaintEvent
+
+    from ._types import Box
+    from ._ui_types import Surface
+    from .chart import PlotArea
+
+
+def _trace(
+    painter: QPainter,
+    area: PlotArea,
+    values: Iterable[float | None],
+    fractions: Sequence[float],
+    cuts: set[int],
+    ink: QColor,
+    width: float,
+    radius: float,
+    *,
+    limit: float | None = None,
+) -> None:
     left, bottom = area.left, area.bottom
     dx = area.right - left
     dy = (bottom - area.top) / (limit or area.series.maximum or 1)
@@ -23,19 +49,19 @@ def _trace(painter, area, values, fractions, cuts, ink, width, radius, *, limit=
     # density use full-width strokes without a second smoothing pass.
     low_density = painter.device().devicePixelRatioF() < 2
     pen.setWidthF(1 if low_density else width)
-    painter.setRenderHint(QPainter.Antialiasing, low_density)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, low_density)
     painter.setPen(pen)
     path = QPainterPath()
 
-    def flush():
+    def flush() -> None:
         if path.elementCount() > 1:
             painter.drawPath(path)
             if limit is None:
                 path.lineTo(path.currentPosition().x(), bottom)
                 path.lineTo(path.elementAt(0).x, bottom)
-                painter.setRenderHint(QPainter.Antialiasing, False)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
                 painter.fillPath(path, tint)
-                painter.setRenderHint(QPainter.Antialiasing, low_density)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, low_density)
         elif path.elementCount():
             painter.drawPoint(path.currentPosition())
         path.clear()
@@ -52,16 +78,19 @@ def _trace(painter, area, values, fractions, cuts, ink, width, radius, *, limit=
     last = path.currentPosition() if path.elementCount() else None
     flush()
     if last is not None:
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(ink)
         painter.drawEllipse(last, radius, radius)
-        painter.setBrush(Qt.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
 
 
 class _Plot:
-    layout_key = None
+    hover_filter: Hover
+    layout_key: tuple[Any, ...] | None = None
 
-    def present(self, series, w, h, theme, size, detail):
+    def present(
+        self, series: Series, w: int, h: int, theme: Theme, size: int, detail: bool
+    ) -> None:
         start, end = series.times[0], series.times[-1]
         span = end - start
         count = max(map(len, series.cores), default=0)
@@ -88,7 +117,9 @@ class _Plot:
                 image = core_plot(series, w, h, theme, size, background=True)
             else:
                 image = plot(series, w, h, theme, size, detail, background=True)
-            grid = QImage(image.tobytes(), w * 2, h * 2, w * 6, QImage.Format_RGB888)
+            grid = QImage(
+                image.tobytes(), w * 2, h * 2, w * 6, QImage.Format.Format_RGB888
+            )
             self.grid = QPixmap.fromImage(grid)
             self.grid.setDevicePixelRatio(2)
             self.ticks = image.info["ticks"]
@@ -112,16 +143,19 @@ class _Plot:
         else:
             self.area = replace(self.area, series=series)
         self.series = series
+        assert isinstance(self, QWidget)
         self.update()
 
-    def paintEvent(self, event):
+    def paintEvent(self, event: QPaintEvent) -> None:
         if self.layout_key is None:
             return
+        assert isinstance(self, QWidget)
         with QPainter(self) as painter:
             painter.drawPixmap(0, 0, self.grid)
             self._paint_values(painter)
 
-    def _paint_values(self, painter):
+    def _paint_values(self, painter: QPainter) -> None:
+        assert self.layout_key is not None
         _, _, theme, size, detail, count, *_ = self.layout_key
         series = self.series
         area = self.area.total if count else self.area
@@ -158,6 +192,7 @@ class _Plot:
         )
         cuts = set(series.cuts)
         if series.lines:
+            assert self.limits is not None
             for region, lines in area.areas:
                 for key, line in lines:
                     _trace(
@@ -184,6 +219,7 @@ class _Plot:
         )
         if not count:
             return
+        assert self.tile_font is not None
         font.setPixelSize(round(self.tile_font / 2))
         painter.setFont(font)
         latest = series.cores[-1]
@@ -209,9 +245,10 @@ class PlotButton(_Plot, QPushButton):
     pass
 
 
-def put_plot(surface, item, box, size, detail):
+def put_plot(surface: Surface, item: Item, box: Box, size: int, detail: bool) -> None:
     key = item.id
     control = surface.controls.get(key)
+    assert isinstance(item.value, Series)
     interactive = detail or item.value.per_process
     if control is None:
         if interactive:
@@ -219,9 +256,11 @@ def put_plot(surface, item, box, size, detail):
         else:
             control = PlotButton(surface.body)
             control.clicked.connect(lambda: surface.invoke(key))
+        control.hover_filter = Hover(control)
         surface.controls[key] = control
-        control.setAttribute(Qt.WA_OpaquePaintEvent)
+        control.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         control.show()
+    assert isinstance(control, (PlotWidget, PlotButton))
     control.setGeometry(*box)
     control.setAccessibleName(surface.accessible(item))
     control.setEnabled(item.enabled)
@@ -232,4 +271,4 @@ def put_plot(surface, item, box, size, detail):
         if interactive and item.action
         else None
     )
-    qt_hover(control, control.area, surface.t, tip, pick)
+    control.hover_filter.present(control.area, surface.t, tip, pick)

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import sys
 import time
@@ -5,12 +7,13 @@ import time
 from gadren.collector import Sampler
 
 
-def test_live_inventory_without_details():
+def test_live_inventory_without_details() -> None:
     sampler = Sampler()
     a = sampler.sample()
     time.sleep(0.03)
     b = sampler.sample()
-    assert os.getpid() in b.rows and b.rows[os.getpid()].rss > 0
+    rss = b.rows[os.getpid()].rss
+    assert rss is not None and rss > 0
     assert a.rows[os.getpid()].birth == b.rows[os.getpid()].birth > 0
     assert b.rows[os.getpid()].cpu is not None
     assert not any(p.sealed for p in b.rows.values())
@@ -27,7 +30,7 @@ def test_live_inventory_without_details():
         assert own.gpu_percent is None and own.gpu_time_ns is None
 
 
-def test_changed_rows_reconstruct_the_full_inventory():
+def test_changed_rows_reconstruct_the_full_inventory() -> None:
     from gadren.model import difference, reduce_batch
 
     sampler = Sampler()

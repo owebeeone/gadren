@@ -1,6 +1,9 @@
 """System charts for the selected recording and time range."""
 
+from __future__ import annotations
+
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from pyrolyze.desktop import PanelItem as Item
 
@@ -12,13 +15,16 @@ from .panel_state import CORES, CPU, GRAPH, MEMORY, WINDOWS, _header, _state
 from .process_chart import COUNTERS, rate
 from .process_inspector import inspector_form
 
+if TYPE_CHECKING:
+    from gryth_pyrolyze.binding import Binding
 
-def graph_form(tab):
+
+def graph_form(tab: Binding) -> list[Item]:
     if tab.tool_id == GRAPH and "pid" in tab.params:
         return inspector_form(tab)
     state = _state(tab)
     v, items = _header(state)
-    if not v:
+    if not v or v.sample is None:
         return items
     rows, status, progress = state.source.timeline.window(
         v,
@@ -94,10 +100,11 @@ def graph_form(tab):
         tab.tool_id
     ]
     if tab.tool_id == CORES:
+        empty: tuple[float, ...] = ()
         cores = (
             tuple(values[4] or () for _, values in rows)
             if rows
-            else ((),) * (len(targets) - 1) + (v.sample.cpu_per_core,)
+            else (empty,) * (len(targets) - 1) + (v.sample.cpu_per_core,)
         )
         if any(cores):
             series = replace(series, cores=cores)

@@ -1,9 +1,15 @@
 """Use original FILETIME ticks and the same opened kernel object for action."""
 
+from __future__ import annotations
+
 import ctypes as c
+import sys
 from ctypes import wintypes as w
 
 import psutil
+
+if sys.platform != "win32":
+    raise ImportError("Windows process inspection requires Windows")
 
 kernel = c.WinDLL("kernel32", use_last_error=True)
 kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
@@ -13,7 +19,7 @@ kernel.GetProcessTimes.argtypes = [w.HANDLE] + [c.POINTER(w.FILETIME)] * 4
 kernel.CloseHandle.argtypes = [w.HANDLE]
 
 
-def inspect_target(pid, *, terminate_birth=None):
+def inspect_target(pid: int, *, terminate_birth: int | None = None) -> int:
     # PROCESS_QUERY_LIMITED_INFORMATION, plus PROCESS_TERMINATE on demand.
     access = 0x1000 if terminate_birth is None else 0x1001
     handle = kernel.OpenProcess(access, False, pid)

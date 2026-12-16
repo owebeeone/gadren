@@ -1,24 +1,42 @@
 """Check the native history itself, including commits with no metric changes."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from gadren.model import Row, Snapshot, difference
 from gadren.records import HistoryRows
 from gadren.store import Machine, Reader, Recorder
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from concurrent.futures import Future
+    from pathlib import Path
 
-def test_changed_properties_and_pid_reuse(tmp_path):
+    from gyldan_shared import CoreHandle
+    from pytest import MonkeyPatch
+
+    from gadren._types import Fields
+    from gadren.chart import Series
+    from gadren.process_chart import Usage
+    from gadren.recording_schema import View
+
+
+def test_changed_properties_and_pid_reuse(tmp_path: Path) -> None:
     previous = None
     with (
         Recorder(tmp_path, Machine(bucket=3600, metrics_only=True)) as writer,
         Reader(tmp_path, writer.name) as reader,
     ):
 
-        def step(row):
+        def step(row: Row) -> int:
             nonlocal previous
             n = 0 if not previous else previous.seq + 1
             current = Snapshot("epoch", n, n + 1, 0, 100, 50, {row.pid: row}, 2**60 + n)
             writer.append(difference(previous, current), "boot", 100 + n)
             previous = current
             assert reader.read(now=100 + n).sample == current
+            assert writer.data is not None
             return writer.data.change
 
         birth = 2**60 + 1
@@ -26,6 +44,7 @@ def test_changed_properties_and_pid_reuse(tmp_path):
         v1 = step(first)
         first_version = writer.state.version
         h = writer.data
+        assert h is not None
         [process] = h.records("Process")
         [metrics] = h.records("ProcessMetrics")
         assert process["properties"]["birth"] == {"$bigint": str(birth)}
@@ -36,7 +55,7 @@ def test_changed_properties_and_pid_reuse(tmp_path):
             "threads": 2,
         }
 
-        def changes(record):
+        def changes(record: Fields) -> list[int]:
             return [v.change_number for v in h.history(record["id"])]
 
         step(first)
@@ -59,8 +78,10 @@ def test_changed_properties_and_pid_reuse(tmp_path):
         assert h.record(writer.active[42].metrics)["properties"]["finished"] is False
         assert len(h.records("Process")) == len(h.records("ProcessMetrics")) == 2
         assert reader.read().exits[42].name == "renamed"
-        assert reader.read(at=third_version).sample.rows[42].rss == 456
-        assert reader.read(at=first_version).sample.rows[42] == first
+        third = reader.read(at=third_version).sample
+        assert third is not None and third.rows[42].rss == 456
+        initial = reader.read(at=first_version).sample
+        assert initial is not None and initial.rows[42] == first
         assert reader.read().sample == previous
         history = HistoryRows()
         for version in (
@@ -77,10 +98,10 @@ def test_changed_properties_and_pid_reuse(tmp_path):
         )
 
 
-def test_unknown_identity_reconnect_and_reboot(tmp_path):
+def test_unknown_identity_reconnect_and_reboot(tmp_path: Path) -> None:
     with Recorder(tmp_path, Machine()) as w, Reader(tmp_path, w.name) as reader:
 
-        def sample(epoch):
+        def sample(epoch: str) -> Snapshot:
             return Snapshot(
                 epoch,
                 0,
@@ -95,6 +116,7 @@ def test_unknown_identity_reconnect_and_reboot(tmp_path):
         reader.read()
         w.mark("disconnect")
         w.append(difference(None, sample("second")), "boot")
+        assert w.data is not None
         assert len(w.data.records("Process")) == 3
         w.mark("reboot")
         w.append(difference(None, sample("third")), "new")
@@ -107,14 +129,14 @@ def test_unknown_identity_reconnect_and_reboot(tmp_path):
         assert view.sample == sample("third") and view.gap and not view.exits
 
 
-def test_sibling_buckets_and_active_readers(tmp_path):
+def test_sibling_buckets_and_active_readers(tmp_path: Path) -> None:
     import asyncio
     import time
     from contextlib import aclosing
 
     from gyldan_core import graph
 
-    async def check():
+    async def check() -> None:
         now = int(time.time())
         with (
             Recorder(tmp_path, Machine(bucket=1, age=60, metrics_only=True)) as w,
@@ -127,14 +149,16 @@ def test_sibling_buckets_and_active_readers(tmp_path):
             first = w.state.buckets[0]
             async with aclosing(a.watch()) as left, aclosing(b.watch()) as right:
 
-                async def pair():
-                    return await asyncio.wait_for(
+                async def pair() -> tuple[View, View]:
+                    first_view, second_view = await asyncio.wait_for(
                         asyncio.gather(anext(left), anext(right)), 5
                     )
+                    return first_view, second_view
 
                 old = await pair()
                 assert all(v.sample == start for v in old)
                 original = a.data
+                assert original is not None
                 pin = original.snapshot(committed=True)
                 assert original.get_parent_ids() == (w.h.get_id(),)
                 for concept in (
@@ -156,6 +180,7 @@ def test_sibling_buckets_and_active_readers(tmp_path):
                 assert all(v.sample == second for v in views)
                 current = w.state.buckets[-1]
                 assert first.handle != current.handle
+                assert w.data is not None
                 assert w.data.get_parent_ids() == (w.h.get_id(),)
                 for concept in ("Sample", "Process", "ProcessMetrics"):
                     assert not w.h.records(concept)
@@ -163,7 +188,7 @@ def test_sibling_buckets_and_active_readers(tmp_path):
 
                 # Both live overlays see newer folder entries, while a pinned
                 # snapshot retains the exact directory it originally saw.
-                def directory(handle):
+                def directory(handle: CoreHandle) -> set[str]:
                     folder = handle.record(w.state.directory)
                     assert folder["properties"]["name"] == "History"
                     return {
@@ -192,7 +217,8 @@ def test_sibling_buckets_and_active_readers(tmp_path):
                     w.data.records("Process")[0]["properties"]["observed_at"] == now - 2
                 )
                 assert a.read(offset=1).sample == start
-                assert b.before((now - 1, "", 0), now).sample == start
+                previous = b.before((now - 1, "", 0), now)
+                assert previous is not None and previous.sample == start
                 assert len(w.h.record(w.state.directory)["keyed"]["entries"]) == 2
                 # A directory-only change must refresh both live subscriptions.
                 with w.h.transaction():
@@ -202,7 +228,10 @@ def test_sibling_buckets_and_active_readers(tmp_path):
                 assert directory(w.data.snapshot(committed=True)) == {current.entry}
                 assert directory(pin) == {first.entry}
                 assert pin.record(first.sample)["properties"]["seq"] == 0
-                assert all(r.data.get_id() == current.handle for r in (a, b))
+                assert all(
+                    r.data is not None and r.data.get_id() == current.handle
+                    for r in (a, b)
+                )
         with Reader(tmp_path, w.name) as reader:
             assert reader.read().sample == second
             assert reader.read(1).sample is None
@@ -214,7 +243,7 @@ def test_sibling_buckets_and_active_readers(tmp_path):
     asyncio.run(check())
 
 
-def test_retirement_and_boundary_replacement(tmp_path):
+def test_retirement_and_boundary_replacement(tmp_path: Path) -> None:
     with Recorder(tmp_path, Machine(bucket=10, age=10, metrics_only=True)) as w:
         prev = None
         for i in range(3):
@@ -224,6 +253,7 @@ def test_retirement_and_boundary_replacement(tmp_path):
             w.append(difference(prev, snap), "boot", (100, 119, 120)[i])
             prev = snap
         assert len(w.state.buckets) == 2
+        assert w.data is not None
         timestamps = {
             item["properties"]["birth"]["$bigint"]: item["properties"]["observed_at"]
             for item in w.data.records("Process")
@@ -238,17 +268,21 @@ def test_retirement_and_boundary_replacement(tmp_path):
         with Reader(tmp_path, w.name) as reader:
             latest = reader.read(now=120)
             assert latest.sample == snap and latest.exits[2].birth == 101
-            assert reader.read(1, now=120).sample.rows[2].birth == 101
+            previous = reader.read(1, now=120).sample
+            assert previous is not None and previous.rows[2].birth == 101
             assert reader.read(2, now=120).sample is None
 
 
-def test_lost_directory_commit_does_not_duplicate_data(tmp_path, monkeypatch):
+def test_lost_directory_commit_does_not_duplicate_data(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
     with (
         Recorder(tmp_path, Machine(bucket=10)) as w,
         Reader(tmp_path, w.name) as reader,
     ):
 
-        def interrupted():
+        def interrupted() -> None:
+            assert w.data is not None
             assert w.data.change == 1
             assert reader.read().sample is None
             raise OSError("interrupted between commits")
@@ -257,11 +291,14 @@ def test_lost_directory_commit_does_not_duplicate_data(tmp_path, monkeypatch):
         snap = Snapshot("run", 0, 1, 0, 100, 40, {2: Row(2, 100, "task")})
         w.append(difference(None, snap), "boot", 100)
         assert reader.read().sample == snap
+        assert w.data is not None
         assert w.data.change == 1 and len(w.data.records("Process")) == 1
         assert len(tuple(w.h.iterator())) == 2
 
 
-def test_finished_metrics_keep_last_values_and_leave_active_query(tmp_path):
+def test_finished_metrics_keep_last_values_and_leave_active_query(
+    tmp_path: Path,
+) -> None:
     from gyldan_core import Condition, PropertyType, PropertyValue, graph
     from gyldan_core import Test as Predicate
 
@@ -286,6 +323,7 @@ def test_finished_metrics_keep_last_values_and_leave_active_query(tmp_path):
         writer.append(difference(None, first), "boot", 100)
         handle = writer.data
         identity = writer.active[42]
+        assert handle is not None
         before = handle.snapshot(committed=True)
         writer.append(difference(first, last), "boot", 101)
         after = handle.snapshot(committed=True)
@@ -301,7 +339,7 @@ def test_finished_metrics_keep_last_values_and_leave_active_query(tmp_path):
         assert len(handle.records("ProcessMetrics")) == 1
 
 
-def test_cpu_list_tracks_logical_processors_and_retains_history(tmp_path):
+def test_cpu_list_tracks_logical_processors_and_retains_history(tmp_path: Path) -> None:
     # A CPU may go offline, or the source may stop reporting per-CPU data.
     readings = ((1.5, 99.0, 0.0), (1.5, 42.0), (), (45.0,))
     with Recorder(tmp_path, Machine()) as w:
@@ -309,6 +347,7 @@ def test_cpu_list_tracks_logical_processors_and_retains_history(tmp_path):
         for n, values in enumerate(readings):
             current = Snapshot("e", n, n + 1, 32, 100, 50, {}, cpu_per_core=values)
             w.append(difference(previous, current), "boot", 100 + n)
+            assert w.data is not None
             [record] = w.data.records("Sample")
             assert record["keyed"].get("cpu_per_core", []) == [
                 {"key": i, "value": value} for i, value in enumerate(values)
@@ -318,10 +357,11 @@ def test_cpu_list_tracks_logical_processors_and_retains_history(tmp_path):
     with Reader(tmp_path, name) as reader:
         for offset, values in enumerate(reversed(readings)):
             sample = reader.read(offset, system_only=True).sample
+            assert sample is not None
             assert sample.cpu == 32 and sample.cpu_per_core == values
 
 
-def test_inspector_trends_follow_lifetime_and_selected_sample(tmp_path):
+def test_inspector_trends_follow_lifetime_and_selected_sample(tmp_path: Path) -> None:
     from queue import Queue
 
     from gadren.live import Live
@@ -335,7 +375,7 @@ def test_inspector_trends_follow_lifetime_and_selected_sample(tmp_path):
         previous = None
         versions = []
         pid = 42
-        for i, (birth, cpu, rss) in enumerate(
+        for i, (birth, usage, resident) in enumerate(
             (
                 (1, 59, 10),
                 (2, None, 20),
@@ -347,20 +387,23 @@ def test_inspector_trends_follow_lifetime_and_selected_sample(tmp_path):
                 (3, 100, 70),
             )
         ):
-            row = Row(pid, birth, "same name", cpu=cpu, rss=rss)
+            row = Row(pid, birth, "same name", cpu=usage, rss=resident)
             current = Snapshot("epoch", i, i + 1, 0, 100, 50, {pid: row})
             writer.append(difference(previous, current), "boot", 100 + i)
             versions.append(writer.state.version)
             previous = current
 
-        callbacks = Queue()
+        callbacks: Queue[tuple[Callable[[Future[Usage]], None], Future[Usage]]] = (
+            Queue()
+        )
         worker = HistoryWorker(Live(tmp_path, writer.name), lambda _: None)
         trend = ProcessTrend(
             worker, lambda f: lambda result: callbacks.put((f, result)), lambda: None
         )
 
-        def charts(index, ended=False):
+        def charts(index: int, ended: bool = False) -> tuple[Series, Series]:
             view = reader.read(at=versions[index])
+            assert view.sample is not None
             item = (view.exits if ended else view.sample.rows)[pid]
             pair = trend.series(view, item, ended)
             if trend.pending:
@@ -387,7 +430,7 @@ def test_inspector_trends_follow_lifetime_and_selected_sample(tmp_path):
             worker.close()
 
 
-def test_reparenting_and_group_changes_are_metadata(tmp_path):
+def test_reparenting_and_group_changes_are_metadata(tmp_path: Path) -> None:
     import io
 
     from gadren.protocol import receive, send
@@ -406,6 +449,7 @@ def test_reparenting_and_group_changes_are_metadata(tmp_path):
                 assert legacy.adds == [Row(15, 3, "worker", uid=20)]
             w.append(batch, "boot", 100 + seq)
             prior = sample
+        assert w.data is not None
         [process] = w.data.records("Process")
         [metrics] = w.data.records("ProcessMetrics")
         assert len(list(w.data.history(process["id"]))) == 3

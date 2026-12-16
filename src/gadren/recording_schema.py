@@ -1,18 +1,27 @@
 """Gyldan schema and shared recording identities."""
 
+from __future__ import annotations
+
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
 import msgspec
 from gyldan_shared import Catalog
 
 from .model import Batch, Row, Snapshot, SystemIO
+from .records import ActiveProcess
+
+if TYPE_CHECKING:
+    from gyldan_shared import CoreHandle
+
+    from ._types import Fields
 
 encode = msgspec.msgpack.encode
 
 
-def default_store():
+def default_store() -> Path:
     return Path.home() / ".gadren" / "records"
 
 
@@ -65,11 +74,11 @@ SAMPLE_FIELDS = {
 }
 
 
-def io_values(entry):
+def io_values(entry: Fields) -> SystemIO:
     return SystemIO(**{key: entry.get(key) for key in SystemIO.__struct_fields__})
 
 
-def core_values(record):
+def core_values(record: Fields) -> tuple[float, ...]:
     return tuple(item["value"] for item in record["keyed"].get("cpu_per_core", ()))
 
 
@@ -84,7 +93,7 @@ class Machine(msgspec.Struct, frozen=True):
     metrics_only: bool = False
     machine_id: str = "local"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if (
             not 250 <= self.interval_ms <= 60000
             or self.bucket <= 0
@@ -119,19 +128,21 @@ class State(msgspec.Struct):
 class Publication(msgspec.Struct, weakref=True):
     batch: Batch
     current: Snapshot
-    fields: dict
-    staged: dict | None = None
-    namespaces: dict = msgspec.field(default_factory=dict)
+    fields: dict[str, Any]
+    staged: dict[int, ActiveProcess] | None = None
+    namespaces: dict[str, tuple[str, dict[str, Any]]] = msgspec.field(
+        default_factory=dict
+    )
     exits: dict[int, Row] = msgspec.field(default_factory=dict)
 
 
 # A combined viewer may reuse the reducer's immutable rows only after the
 # live query has resolved the same durable, visible child and commit token.
 # Writers retain one publication each. This cache never drives delivery.
-_publications = WeakValueDictionary()
+_publications: WeakValueDictionary[str, Publication] = WeakValueDictionary()
 
 
-def fresh(machine, status, received, now):
+def fresh(machine: Machine, status: str, received: float, now: float) -> bool:
     return (
         status == "recording"
         and 0 <= now - received <= 3 * machine.interval_ms / 1000
@@ -157,9 +168,9 @@ class View(msgspec.Struct, frozen=True):
     commit_id: str = ""
     previous: int = 0
     floor: int = 0
-    trend: tuple = ()
+    trend: tuple[tuple[int, float, float, int, int], ...] = ()
 
-    def live(self, now=None):
+    def live(self, now: float | None = None) -> bool:
         now = time.time() if now is None else now
         return (
             self.sample is not None
@@ -168,7 +179,7 @@ class View(msgspec.Struct, frozen=True):
         )
 
 
-def sessions(root: Path):
+def sessions(root: Path) -> list[str]:
     if not root.is_dir():
         return []
     return sorted(
@@ -177,7 +188,7 @@ def sessions(root: Path):
     )
 
 
-def _session_values(state):
+def _session_values(state: State) -> Fields:
     values = msgspec.to_builtins(state)
     # Keep the directory stable between rotations. Only the live charge moves.
     if state.buckets:
@@ -187,7 +198,7 @@ def _session_values(state):
     return values
 
 
-def _state(handle, identity):
+def _state(handle: CoreHandle, identity: str) -> State:
     fields = handle.record(identity)["properties"]
     fields["buckets"] = msgspec.json.decode(fields["buckets"], type=list[Bucket])
     if "active_bytes" in fields:
@@ -195,7 +206,7 @@ def _state(handle, identity):
     return State(**fields)
 
 
-def _resolve(root, identity):
+def _resolve(root: CoreHandle, identity: str) -> CoreHandle:
     # Shared currently resolves main by name and descendants by traversal.
     for child in root.iterator():
         if child.get_id() == identity:
@@ -203,12 +214,12 @@ def _resolve(root, identity):
     raise RuntimeError("published history handle unavailable")
 
 
-def _entries(head, state):
+def _entries(head: CoreHandle, state: State) -> set[str]:
     if not state.directory:
         return set()
     directory = head.record(state.directory)
     return {item["value"]["$ref"] for item in directory["keyed"].get("entries", ())}
 
 
-def machine_record(handle, identity):
+def machine_record(handle: CoreHandle, identity: str) -> Machine:
     return Machine(**handle.record(identity)["properties"])

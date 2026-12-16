@@ -1,12 +1,24 @@
 """Native Gyldan process lifetimes and sparse, versioned metric properties."""
 
+from __future__ import annotations
+
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from gyldan_core import Condition, graph
 from gyldan_core import Test as Predicate
 
 from .model import NamespaceTraffic, Row, validate
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
+    from gyldan_core import ConceptInstance, Version
+    from gyldan_shared import CoreHandle
+
+    from ._types import Check, Fields, NamespaceMap, RecordChange, RowPair
+    from .model import Batch, Snapshot
 
 METRICS = (
     "cpu",
@@ -31,7 +43,7 @@ PROJECTIONS = {
 }
 
 
-def define_processes(handle):
+def define_processes(handle: CoreHandle) -> None:
     handle.define_concept(
         "NetworkNamespace",
         {
@@ -78,7 +90,7 @@ def define_processes(handle):
     )
 
 
-def set_changes(handle, identity, old, new):
+def set_changes(handle: CoreHandle, identity: str, old: Fields, new: Fields) -> None:
     for key, value in new.items():
         if old.get(key) != value:
             if value is None:
@@ -94,7 +106,13 @@ class ActiveProcess:
     observed_at: float
 
 
-def write_namespaces(handle, existing, current, boot, carried):
+def write_namespaces(
+    handle: CoreHandle,
+    existing: NamespaceMap,
+    current: Snapshot,
+    boot: str,
+    carried: set[str],
+) -> NamespaceMap:
     """Stage bucket-local references and write each namespace only once."""
     members = Counter(row.netns for row in current.rows.values() if row.netns)
     result = existing.copy()
@@ -125,7 +143,9 @@ def write_namespaces(handle, existing, current, boot, carried):
     return result
 
 
-def read_namespaces(handle, rows, boot):
+def read_namespaces(
+    handle: CoreHandle, rows: dict[int, Row], boot: str
+) -> dict[str, NamespaceTraffic]:
     if not any(row.netns for row in rows.values()):
         return {}
     result = {}
@@ -142,7 +162,13 @@ def read_namespaces(handle, rows, boot):
     return result
 
 
-def _insert(handle, row, boot, observed_at, namespaces):
+def _insert(
+    handle: CoreHandle,
+    row: Row,
+    boot: str,
+    observed_at: float,
+    namespaces: NamespaceMap,
+) -> ActiveProcess:
     values = {
         "pid": row.pid,
         "birth": {"$bigint": str(row.birth)},
@@ -172,7 +198,9 @@ def _insert(handle, row, boot, observed_at, namespaces):
     return ActiveProcess(process, metrics, observed_at)
 
 
-def _finish(handle, ids, now, exit_version):
+def _finish(
+    handle: CoreHandle, ids: ActiveProcess, now: float, exit_version: int | None
+) -> None:
     # Close this tracked lifetime atomically. Only confirmed exits are events.
     handle.set(ids.process, "closed_at", now)
     handle.set(ids.metrics, "finished", True)
@@ -180,7 +208,9 @@ def _finish(handle, ids, now, exit_version):
         handle.set(ids.process, "exit_version", exit_version)
 
 
-def _update(handle, ids, old, row, namespaces):
+def _update(
+    handle: CoreHandle, ids: ActiveProcess, old: Row, row: Row, namespaces: NamespaceMap
+) -> None:
     if row.netns != old.netns:
         if row.netns:
             handle.set(
@@ -200,27 +230,27 @@ def _update(handle, ids, old, row, namespaces):
 
 
 def write_rows(
-    handle,
-    active,
-    previous,
-    current,
-    boot,
-    previous_boot,
-    batch,
-    now,
-    version,
+    handle: CoreHandle,
+    active: dict[int, ActiveProcess],
+    previous: Snapshot | None,
+    current: Snapshot,
+    boot: str,
+    previous_boot: str,
+    batch: Batch,
+    now: float,
+    version: int,
     *,
-    namespaces,
-    baseline=False,
-):
+    namespaces: NamespaceMap,
+    baseline: bool = False,
+) -> dict[int, ActiveProcess]:
     """Stage IDs until the enclosing sample transaction has definitely committed."""
     old = previous.rows if previous else {}
     rows = current.rows
     exited = {pid for pid, _ in batch.exits}
 
-    def continuing(pid):
+    def continuing(pid: int) -> bool:
         before, row = old.get(pid), rows.get(pid)
-        return (
+        return bool(
             before
             and row
             and row.birth
@@ -255,6 +285,7 @@ def write_rows(
     for pid in touched:
         before, row = old.get(pid), rows.get(pid)
         if continuing(pid):
+            assert before is not None and row is not None
             _update(handle, ids[pid], before, row, namespaces)
             continue
         if before:
@@ -264,7 +295,7 @@ def write_rows(
     return ids
 
 
-def _row(info, metrics):
+def _row(info: Fields, metrics: Fields) -> Row:
     row = Row(
         info["pid"],
         info["birth"],
@@ -282,12 +313,14 @@ def _row(info, metrics):
 class ProcessView:
     """Load a committed snapshot once, then use Gyldan's change index."""
 
-    version: object = None
-    info: dict = field(default_factory=dict)
-    metrics: dict = field(default_factory=dict)
-    rows: dict = field(default_factory=dict)
+    version: Version | None = None
+    info: dict[str, Fields] = field(default_factory=dict)
+    metrics: dict[str, Fields] = field(default_factory=dict)
+    rows: dict[int, Row] = field(default_factory=dict)
 
-    def _changes(self, handle, target, check=lambda: None):
+    def _changes(
+        self, handle: CoreHandle, target: Version, check: Check = lambda: None
+    ) -> Iterator[RecordChange]:
         if self.version is None:
             for concept, fields in PROJECTIONS.items():
                 # Old recordings have no extended identity or GPU fields.
@@ -320,7 +353,7 @@ class ProcessView:
         changed = {slot.record_id for slot in slots}
         yield from _read_changes(handle, changed | created, check)
 
-    def read(self, handle, version):
+    def read(self, handle: CoreHandle, version: int) -> RowPair:
         target = handle.get_version()
         info = self.info.copy()
         metrics = self.metrics.copy()
@@ -355,7 +388,7 @@ class ProcessView:
         return rows, exits
 
 
-def _properties(instance, fields):
+def _properties(instance: ConceptInstance, fields: tuple[str, ...]) -> Fields:
     # These are Gadren-owned scalar fields with no schema defaults. Read the
     # stored values without looking up each field definition for every row.
     return {
@@ -365,7 +398,9 @@ def _properties(instance, fields):
     }
 
 
-def _read_changes(handle, identities, check):
+def _read_changes(
+    handle: CoreHandle, identities: Iterable[str], check: Check
+) -> Iterator[RecordChange]:
     concepts = {handle.concept_id(name): name for name in PROJECTIONS}
     for identity in identities:
         check()
@@ -375,7 +410,7 @@ def _read_changes(handle, identities, check):
             yield identity, concept, _properties(obj, PROJECTIONS[concept])
 
 
-def _baseline(fixed, check):
+def _baseline(fixed: CoreHandle, check: Check) -> Iterator[RecordChange]:
     for concept, fields in PROJECTIONS.items():
         for obj in fixed.instances_of(fixed.concept_id(concept)):
             check()
@@ -385,17 +420,20 @@ def _baseline(fixed, check):
 class HistoryRows:
     """One detached, reversible set of record values per history worker."""
 
-    def __init__(self):
-        self.key = None
-        self.change = None
-        self.records = {}
+    def __init__(self) -> None:
+        self.key: str | None = None
+        self.change: int | None = None
+        self.records: dict[str, tuple[str, Fields]] = {}
 
-    def read(self, child, fixed, version, check):
+    def read(
+        self, child: CoreHandle | None, fixed: CoreHandle, version: int, check: Check
+    ) -> RowPair:
         key = fixed.get_id()
         # Read the change index on the newer snapshot, values on the target.
         # Independent buckets have unrelated identities and need a fresh base.
         if (
             child is not None
+            and self.change is not None
             and self.key == key
             and abs(fixed.change - self.change) <= 8
         ):

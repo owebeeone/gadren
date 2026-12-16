@@ -1,9 +1,12 @@
 """Use a local TAUT producer as SSH and independent Gyldan recordings."""
 
+from __future__ import annotations
+
 import os
 import sys
 import time
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -11,14 +14,29 @@ from gadren.live import Live
 from gadren.machines import MachinePanel, Sources, saved
 from gadren.store import Machine, Reader, Recorder, sessions
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
 
-def test_saved_machines(tmp_path):
+    from gryth import ToolLink
+    from gryth_pyrolyze.binding import Binding
+    from pyrolyze.desktop import PanelItem as Item
+    from pytest import MonkeyPatch
+
+
+def invoke(item: Item, *args: object) -> None:
+    assert item.action is not None
+    item.action(*args)
+
+
+def test_saved_machines(tmp_path: Path) -> None:
     with Recorder(tmp_path, Machine(host="sample", age=3600)) as recorder:
         name = recorder.name
     sources = Sources(Live(tmp_path, name), False)
     panel = MachinePanel(sources)
     assert len(panel.recordings) == 1
     panel.edit(machine=panel.recordings[0][1])
+    assert panel.editor is not None
     panel.editor.host = "-bad"
     panel.apply(panel.persist)
     assert panel.notice and not saved(tmp_path)
@@ -33,6 +51,7 @@ def test_saved_machines(tmp_path):
     assert original.host == "test@fixture.invalid" and original.age == 3600
     assert original.environment == "a" * 32
     panel.edit(key, original)
+    assert panel.editor is not None
     panel.editor.interval = "500"
     panel.apply(panel.persist)
     updated = saved(tmp_path)[key]
@@ -47,10 +66,10 @@ def test_saved_machines(tmp_path):
         assert r.read().machine.host == "sample"
 
 
-def test_panel_remote_and_ownership(tmp_path, monkeypatch):
+def test_panel_remote_and_ownership(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     calls = []
 
-    def fake_ssh(host, command):
+    def fake_ssh(host: str, command: str) -> list[str]:
         calls.append((host, command))
         return [sys.executable, "-m", "gadren.cli", "collect", "--protocol", "2"]
 
@@ -58,32 +77,34 @@ def test_panel_remote_and_ownership(tmp_path, monkeypatch):
     with Recorder(tmp_path, Machine(metrics_only=True)) as home:
         local = Live(tmp_path, home.name)
         sources = Sources(local, False)
-        opened = []
-        tab = SimpleNamespace(desk=SimpleNamespace(open=opened.append))
-        panel = MachinePanel(sources)
+        opened: list[ToolLink] = []
+        tab = cast("Binding", SimpleNamespace(desk=SimpleNamespace(open=opened.append)))
+        panel: MachinePanel | None = MachinePanel(sources)
 
-        def items():
+        def items() -> dict[str, Item]:
+            assert panel is not None
             return {item.id: item for item in panel.form(tab)}
 
         try:
-            items()["add-machine"].action()
-            items()["host"].action("demo.invalid")
-            items()["interval"].action("500")
-            items()["save"].action()
+            invoke(items()["add-machine"])
+            invoke(items()["host"], "demo.invalid")
+            invoke(items()["interval"], "500")
+            invoke(items()["save"])
+            assert panel is not None
             assert not panel.notice and not calls
             [key] = panel.profiles
-            items()["start-" + key].action()
+            invoke(items()["start-" + key])
             assert not panel.notice and not opened
             monitor = sources.owned[key]
             name = monitor.name
-            assert name != home.name
+            assert name is not None and name != home.name
             deadline = time.monotonic() + 8
             with Reader(tmp_path, name) as reader:
                 while time.monotonic() < deadline and not reader.read().sample:
                     time.sleep(0.05)
                 assert reader.read().sample
             assert calls == [("demo.invalid", "gadren collect --protocol 2")]
-            items()["open-" + name].action()
+            invoke(items()["open-" + name])
             [link] = opened
             assert sources.resolve(link.params["recording"]).name == name
             assert sources.resolve(None) is local
@@ -104,25 +125,18 @@ def test_panel_remote_and_ownership(tmp_path, monkeypatch):
             assert reader.read().status == "stopped"
 
 
-@pytest.mark.parametrize("backend", ["qt6", "tk"])
-def test_machine_menu(tmp_path, backend):
+def test_machine_menu(tmp_path: Path) -> None:
     import subprocess
 
-    if (
-        backend == "tk"
-        and sys.platform.startswith("linux")
-        and not os.getenv("DISPLAY")
-    ):
-        pytest.skip("Tk requires a display")
     subprocess.run(
-        [sys.executable, __file__, str(tmp_path), backend],
+        [sys.executable, __file__, str(tmp_path)],
         env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
         check=True,
         timeout=25,
     )
 
 
-def exercise(root, backend):
+def exercise(root: Path) -> None:
     from gadren.desktop import mounted
     from gadren.model import Row, Snapshot, difference
     from gadren.panels import (
@@ -134,16 +148,6 @@ def exercise(root, backend):
         process_form,
     )
 
-    if backend == "tk":
-        import tkinter
-
-        loader = tkinter.Tk.loadtk
-
-        def invisible(self, *args, **kwargs):
-            loader(self, *args, **kwargs)
-            self.attributes("-alpha", 0.0)
-
-        tkinter.Tk.loadtk = invisible
     with Recorder(root, Machine(host="remote.invalid")) as older:
         previous = Snapshot("past", 0, 1, 0, 800, 400, {555: Row(555, 88, "Previous")})
         older.append(difference(None, previous), "fixture", time.time() - 90)
@@ -154,7 +158,7 @@ def exercise(root, backend):
         for rec, label in ((local, "Local"), (remote, "Remote")):
             snap = Snapshot("epoch", 0, 1, 0, 800, 400, {555: Row(555, 1212, label)})
             rec.append(difference(None, snap), "fixture")
-        with mounted(root, local.name, backend) as (desk, native, source):
+        with mounted(root, local.name) as (desk, native, source):
             next(i for i in desk.host.menu() if i.label == "Machines").action()
             desk.host.module.run(native, desk.host, 0.9)
             page = next(
@@ -163,14 +167,11 @@ def exercise(root, backend):
                 if "add-machine" in getattr(v, "items", {})
             )
 
-            def pump():
+            def pump() -> None:
                 desk.host.tick()
-                if backend == "tk":
-                    native.host.root.update()
-                else:
-                    from PySide6.QtWidgets import QApplication
+                from PySide6.QtWidgets import QApplication
 
-                    QApplication.processEvents()
+                QApplication.processEvents()
 
             page.invoke("add-machine")
             pump()
@@ -193,7 +194,11 @@ def exercise(root, backend):
             while time.monotonic() < until and _state(tab).latest is None:
                 desk.delivery.drain()
                 time.sleep(0.02)
+            from gadren.chart import Series
+            from gadren.process_list import ProcessRows
+
             data = next(i.value for i in process_form(tab) if i.id == "results")
+            assert isinstance(data, ProcessRows)
             assert data.rows[0].name == "Remote"
             desk.open(data.link(0))
             detail = list(desk.sessions.values())[-1]
@@ -205,10 +210,10 @@ def exercise(root, backend):
             assert _state(detail).source is _state(tab).source
             assert _state(detail).source is not source
 
-            def controls():
+            def controls() -> dict[str, Item]:
                 return {i.id: i for i in process_form(tab)}
 
-            def wait_for(predicate):
+            def wait_for(predicate: Callable[[], object]) -> None:
                 deadline = time.monotonic() + 5
                 while not predicate():
                     assert time.monotonic() < deadline, desk.errors
@@ -217,13 +222,14 @@ def exercise(root, backend):
                     time.sleep(0.01)
 
             wait_for(lambda: controls()["timeline"].value == (1, 0))
-            controls()["timeline"].action(1)
+            invoke(controls()["timeline"], 1)
             assert "loading" in controls()
-            controls()["timeline"].action(0)
+            invoke(controls()["timeline"], 0)
             assert not _state(tab).loading and _state(tab).history is None
-            controls()["timeline"].action(1)
+            invoke(controls()["timeline"], 1)
             wait_for(lambda: not _state(tab).loading)
             past = controls()["results"].value
+            assert isinstance(past, ProcessRows)
             assert past.view.recording == older.name and not past.view.live()
             assert "boundary" in controls()["notice"].label
             assert past.view.version == data.view.version
@@ -234,44 +240,52 @@ def exercise(root, backend):
             info = {i.id: i for i in inspector_form(prior)}
             assert "Previous" in info["process"].label
             assert not {"grace", "force"}.intersection(info)
-            info["timeline"].action(0)
+            invoke(info["timeline"], 0)
             desk.delivery.drain()
             assert "absent" in {i.id for i in inspector_form(prior)}
-            controls()["timeline"].action(0)
-            assert controls()["results"].value.view.recording == remote.name
+            invoke(controls()["timeline"], 0)
+            result = controls()["results"].value
+            assert (
+                isinstance(result, ProcessRows) and result.view.recording == remote.name
+            )
             assert not {"history", "local-time", "go"}.intersection(controls())
-            controls()["step-back"].action()
+            invoke(controls()["step-back"])
             wait_for(lambda: not _state(tab).loading)
             for key, plugin, maximum in (
                 ("cpu-chart", CPU, 100),
                 ("mem-chart", MEMORY, 800),
             ):
-                controls()[key].action()
+                invoke(controls()[key])
                 graph = list(desk.sessions.values())[-1]
                 assert graph.tool_id == plugin
                 assert _state(graph).source is _state(tab).source
                 wait_for(
-                    lambda graph=graph: (
-                        "detail-plot" in {i.id for i in graph_form(graph)}
+                    lambda: (
+                        "detail-plot" in {i.id for i in graph_form(graph)}  # noqa: B023 - synchronous wait within this iteration
                     )
                 )
                 plot = next(i.value for i in graph_form(graph) if i.id == "detail-plot")
+                assert isinstance(plot, Series)
                 assert plot.maximum == maximum
                 assert plot.times == (past.view.received,)
-                assert _state(graph).history.recording == older.name
-                assert not _state(graph).history.sample.rows
-                assert _state(tab).history.recording == older.name
-                controls()["timeline"].action(0)
+                history = _state(graph).history
+                assert history is not None and history.recording == older.name
+                assert history.sample is not None and not history.sample.rows
+                past_view = _state(tab).history
+                assert past_view is not None and past_view.recording == older.name
+                invoke(controls()["timeline"], 0)
                 assert _state(tab).history is None
                 if plugin == MEMORY:
                     desk.close(tab.id)
                 item = next(i for i in graph_form(graph) if i.id == "detail-plot")
+                assert item.action and isinstance(item.value, Series)
                 item.action(item.value.targets[0])
                 if plugin == MEMORY:
                     tab = list(desk.sessions.values())[-1]
                     assert tab.tool_id == "gadren.tasks.list"
-                wait_for(lambda tab=tab: _state(tab).history is not None)
-                assert _state(tab).history.recording == older.name
+                wait_for(lambda: _state(tab).history is not None)  # noqa: B023 - synchronous wait
+                past_view = _state(tab).history
+                assert past_view is not None and past_view.recording == older.name
                 assert _state(tab).source is _state(graph).source
                 desk.close(graph.id)
             assert not desk.errors, desk.errors
@@ -280,4 +294,4 @@ def exercise(root, backend):
 if __name__ == "__main__":
     from pathlib import Path
 
-    exercise(Path(sys.argv[1]), sys.argv[2])
+    exercise(Path(sys.argv[1]))

@@ -1,17 +1,27 @@
 """Never contact a host or installer. Exercise the isolated management routine."""
 
+from __future__ import annotations
+
 import hashlib
 import io
-import os
+import sys
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX bootstrap")
+if TYPE_CHECKING:
+    from pathlib import Path
+    from typing import Any
+
+    from pytest import MonkeyPatch
+
+if sys.platform == "win32":
+    pytest.skip("POSIX bootstrap", allow_module_level=True)
 from gadren import managed
 
 
-def setup_fake(tmp_path, uid):
+def setup_fake(tmp_path: Path, uid: str) -> None:
     data = b"dummy"
     managed.manage(
         tmp_path,
@@ -24,10 +34,10 @@ def setup_fake(tmp_path, uid):
     )
 
 
-def test_install_lifecycle(tmp_path, monkeypatch):
+def test_install_lifecycle(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     calls = []
 
-    def fake(cmd, **kw):
+    def fake(cmd: list[str], **kw: Any) -> SimpleNamespace:
         calls.append(cmd)
         if len(calls) == 1:
             raise FileNotFoundError
@@ -45,11 +55,11 @@ def test_install_lifecycle(tmp_path, monkeypatch):
     assert not (tmp_path / uid).exists()
 
 
-def test_failed_setup_and_ownership(tmp_path, monkeypatch):
+def test_failed_setup_and_ownership(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     import fcntl
     import subprocess
 
-    def interrupted(*args, **kwargs):
+    def interrupted(*args: object, **kwargs: object) -> None:
         raise subprocess.CalledProcessError(1, "installer")
 
     monkeypatch.setattr(managed.subprocess, "run", interrupted)

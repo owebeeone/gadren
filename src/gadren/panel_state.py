@@ -1,8 +1,11 @@
 """Shared tab state, history navigation and panel header."""
 
+from __future__ import annotations
+
 import sys
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from gryth import ToolLink
 from pyrolyze.desktop import PanelItem as Item
@@ -15,6 +18,16 @@ from .protection import Keys
 from .store import Reader, View
 from .timeline import HistoryWorker
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from concurrent.futures import Future
+
+    from gryth_pyrolyze.binding import Binding
+
+    from ._types import LiveUpdate, Point, ProcessDetails, SearchResult
+    from .live import Live
+    from .model import Row
+
 LIST = "gadren.tasks.list"
 INSPECT = "gadren.tasks.inspector"
 GRAPH = "gadren.graph"
@@ -24,32 +37,36 @@ MEMORY = "gadren.system.memory"
 WINDOWS = {60: "1 minute", 600: "10 minutes", 3600: "1 hour", 0: "All"}
 
 
-def host_label(host):
+def host_label(host: str) -> str:
     return host or ("This Mac" if sys.platform == "darwin" else "Local")
 
 
-def when(received):
+def when(received: float) -> str:
     return time.strftime("%d %b  %H:%M:%S", time.localtime(received))
 
 
-def _amount(value):
+def _amount(value: float | None) -> str:
     if value is None:
         return "—"
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if value < 1024 or unit == "TiB":
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024:
             return f"{value:,} B" if unit == "B" else f"{value:,.1f} {unit}"
         value /= 1024
+    return f"{value:,.1f} TiB"
 
 
-def _count(value):
+def _count(value: int | None) -> str:
     return "—" if value is None else f"{value:,}"
 
 
-def size(value):
+def size(value: int | None) -> str:
     return "—" if value is None else f"{value / 1048576:,.1f}"
 
 
-def inspect_link(row, v, recording=None, origin=None):
+def inspect_link(
+    row: Row, v: View, recording: str | None = None, origin: int | None = None
+) -> ToolLink:
+    assert v.sample is not None
     return ToolLink(
         INSPECT,
         {
@@ -67,22 +84,22 @@ def inspect_link(row, v, recording=None, origin=None):
 
 @dataclass
 class State:
-    source: object
-    latest: object = None
+    source: Live
+    latest: LiveUpdate | None = None
     revision: int = 0
     query: str = ""
     sort: str = "cpu"
     reverse: bool = True
     history: View | None = None
     notice: str = ""
-    revealed: tuple | None = None
+    revealed: tuple[bytes, ProcessDetails] | None = None
     loaded: bool = False
     blocked: bool = False
     detail_page: int = 0
     window: int = 60
-    metrics: tuple = ("cpu", "rss")
+    metrics: tuple[str, ...] = ("cpu", "rss")
 
-    def toggle(self, key):
+    def toggle(self, key: str) -> None:
         if key in self.metrics:
             if len(self.metrics) > 1:
                 self.metrics = tuple(k for k in self.metrics if k != key)
@@ -91,13 +108,13 @@ class State:
 
     worker: HistoryWorker | None = None
     trend: ProcessTrend | None = None
-    target: tuple | None = None
+    target: Point | None = None
 
     @property
-    def loading(self):
+    def loading(self) -> bool:
         return self.worker is not None and self.worker.pending is not None
 
-    def choose(self, key):
+    def choose(self, key: str) -> None:
         self.reverse = (
             not self.reverse
             if self.sort == key
@@ -105,10 +122,10 @@ class State:
         )
         self.sort = key
 
-    def search(self, text):
+    def search(self, text: str) -> None:
         self.query = text
 
-    def seek(self, version, recording=None):
+    def seek(self, version: int, recording: str | None = None) -> None:
         self.revealed = None
         self.notice = ""
         self.history = None
@@ -121,7 +138,7 @@ class State:
             if version:
                 self.worker.submit((None, recording or self.source.name, version))
 
-    def slide(self, tip, back):
+    def slide(self, tip: Point, back: int) -> None:
         if not back:
             self.seek(0)
             return
@@ -131,22 +148,24 @@ class State:
             return
         self.jump(target)
 
-    def jump(self, target):
+    def jump(self, target: Point) -> None:
         self.revealed = None
         self.target = target
         self.notice = ""
         if self.trend:
             self.trend.cancel()
+        assert self.worker is not None
         self.worker.submit(target)
 
-    def step(self, tip, direction):
+    def step(self, tip: Point, direction: int) -> None:
         # Resolve from the pending destination too, so fast repeated clicks
         # advance once each while the worker is still reading the first one.
         selected = self.target or (position(self.history) if self.history else None)
         count, back = self.source.timeline.scale(tip, selected)
         self.slide(tip, min(count, max(0, back + direction)))
 
-    def finish(self, future):
+    def finish(self, future: Future[SearchResult]) -> None:
+        assert self.worker is not None
         self.worker.pending = self.worker.stop = None
         self.target = None
         self.revealed = None
@@ -168,7 +187,7 @@ class State:
         if skipped:
             self.notice = (self.notice + " Some recordings are unavailable.").strip()
 
-    def reveal(self, v, row):
+    def reveal(self, v: View, row: Row) -> None:
         self.revealed = None
         try:
             fields = Keys(self.source.root).open(row.sealed, v.boot, row.pid, row.birth)
@@ -178,9 +197,11 @@ class State:
         except Exception:  # noqa: BLE001 - never display a credential provider exception
             self.notice = "Protected details unavailable. Check the credential store."
 
-    def action(self, v, row, force, confirm):
-        def matches(view):
-            if not isinstance(view, View) or not view.sample:
+    def action(
+        self, v: View, row: Row, force: bool, confirm: Callable[[Row, bool], bool]
+    ) -> None:
+        def matches(view: LiveUpdate | None) -> bool:
+            if not isinstance(view, View) or not view.sample or v.sample is None:
                 return False
             candidate = view.sample.rows.get(row.pid)
             return (
@@ -218,7 +239,7 @@ class State:
             self.notice = f"Action refused ({type(exc).__name__})."
 
 
-def _state(tab):
+def _state(tab: Binding) -> State:
     s = tab.read(tab.keys.key("gadren.panel"))
     if not s.loaded:
         s.loaded = True
@@ -227,7 +248,7 @@ def _state(tab):
     return s
 
 
-def _header(s):
+def _header(s: State) -> tuple[View | None, list[Item]]:
     if s.blocked and s.loading:
         return None, [Item("loading", "heading", "Loading history…")]
     if s.blocked:

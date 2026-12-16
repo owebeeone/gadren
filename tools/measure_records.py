@@ -4,14 +4,18 @@ The capture contains process names. Keep it in a private temporary directory.
 Replay writes only to a temporary catalog, with one independent reader.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import statistics
+import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import msgspec
 
@@ -20,8 +24,13 @@ from gadren.feed import capture
 from gadren.model import Batch, difference, reduce_batch
 from gadren.store import Machine, Reader, Recorder
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
-def collect(path, seconds):
+    from gadren._types import Fields
+
+
+def collect(path: Path, seconds: int) -> None:
     stop = threading.Event()
     batches = []
     for batch in capture(Sampler(), 1000, stop):
@@ -34,15 +43,15 @@ def collect(path, seconds):
         dest.write(msgspec.msgpack.encode(batches))
 
 
-def footprint(root):
+def footprint(root: Path) -> Fields:
     files = [f for f in (root / ".gyldan").iterdir() if f.is_file()]
 
-    def disk(paths):
-        return (
-            sum(f.stat().st_blocks * 512 for f in paths)
-            if hasattr(files[0].stat(), "st_blocks")
-            else None
-        )
+    def disk(paths: Iterable[Path]) -> int | None:
+        if sys.platform == "win32":
+            return None
+        if not files or not hasattr(files[0].stat(), "st_blocks"):
+            return None
+        return sum(f.stat().st_blocks * 512 for f in paths)
 
     return {
         "file_bytes": sum(f.stat().st_size for f in files),
@@ -52,7 +61,7 @@ def footprint(root):
     }
 
 
-def growth(path, root, cycles):
+def growth(path: Path, root: Path, cycles: int) -> Fields:
     """Repeat a one-second trace without resetting the process inventory at each join."""
     batches = msgspec.msgpack.decode(path.read_bytes(), type=list[Batch])
     if (
@@ -93,7 +102,7 @@ def growth(path, root, cycles):
     }
 
 
-def replay(path, root):
+def replay(path: Path, root: Path) -> Fields:
     batches = msgspec.msgpack.decode(path.read_bytes(), type=list[Batch])
     if len(batches) < 2:
         raise ValueError("need two samples")
@@ -123,7 +132,7 @@ def replay(path, root):
             if index % 60 == 0:
                 sizes[index] = footprint(root)
 
-    def stats(times):
+    def stats(times: list[float]) -> Fields:
         return {
             "startup": times[0],
             "mean": statistics.mean(times[1:]),

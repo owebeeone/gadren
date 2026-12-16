@@ -1,0 +1,9 @@
+"""ABI of Gadren's bundled macOS extension."""
+
+from .collector import FullReading
+
+def boot_id() -> str: ...
+def sample(
+    previous: object | None, refresh: int, /
+) -> tuple[object, list[FullReading], list[int]]: ...
+def signal_target(pid: int, birth: int, sig: int, /) -> None: ...

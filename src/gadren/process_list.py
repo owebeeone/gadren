@@ -1,6 +1,9 @@
 """Process list filters, table and preview controls."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from pyrolyze.desktop import PanelItem as Item
 
@@ -9,11 +12,17 @@ from .graph_controls import _graph_link, _series
 from .panel_state import CPU, MEMORY, _amount, _header, _state, inspect_link, size
 from .store import View
 
+if TYPE_CHECKING:
+    from gryth import ToolLink
+    from gryth_pyrolyze.binding import Binding
 
-def process_form(tab):
+    from .model import Row
+
+
+def process_form(tab: Binding) -> list[Item]:
     s = _state(tab)
     v, items = _header(s)
-    if not v:
+    if not v or v.sample is None:
         return items
     sample = v.sample
     q = s.query.strip().casefold()
@@ -23,7 +32,7 @@ def process_form(tab):
         if not q or q in r.name.casefold() or q in str(r.pid)
     ]
 
-    def key(r):
+    def key(r: Row) -> str | float:
         x = getattr(r, s.sort)
         return x.casefold() if s.sort in TEXT else x
 
@@ -106,17 +115,17 @@ class ProcessRows:
     """One immutable display order for both rendering and identity-bound links."""
 
     view: View
-    rows: tuple
-    order: tuple
+    rows: tuple[Row, ...]
+    order: tuple[str, str, bool]
     recording: str
     origin: int
-    fields: tuple = tuple(COLUMNS)
+    fields: tuple[str, ...] = tuple(COLUMNS)
     start: int = 0
 
-    def link(self, index):
+    def link(self, index: int) -> ToolLink:
         return inspect_link(self.rows[index], self.view, self.recording, self.origin)
 
-    def text(self, index, column):
+    def text(self, index: int, column: int) -> str:
         row = self.rows[index]
         key = self.fields[column]
         value = getattr(row, key)
@@ -133,25 +142,3 @@ class ProcessRows:
         if key.endswith("_bytes") or "_bytes_" in key:
             return _amount(value)
         return str(value)
-
-    def fallback(self, tab):
-        # Providers without a virtual table can use the standard scroll panel.
-        for index in range(len(self.rows)):
-            slot = str(index)
-            yield Item("pid-" + slot, "number", self.text(index, 0), row=slot)
-            yield Item(
-                "proc-" + slot,
-                "button",
-                self.text(index, 1),
-                lambda index=index: tab.desk.open(self.link(index)),
-                row=slot,
-                weight=2.5,
-            )
-            for column, key, weight in ((2, "cpu", 1.17), (3, "rss", 1.52)):
-                yield Item(
-                    key + "-" + slot,
-                    "number",
-                    self.text(index, column),
-                    row=slot,
-                    weight=weight,
-                )

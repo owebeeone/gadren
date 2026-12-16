@@ -20,8 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 desktop = ["pyrolyze-gryth[qt6]>=0.1,<0.2"]
-tk = ["pyrolyze-gryth[tk]>=0.1,<0.2"]
-appkit = ["pyrolyze-gryth[appkit]>=0.1,<0.2; sys_platform == 'darwin'"]
+typecheck = ["mypy>=2.4,<3"]
 test = ["pytest>=8", "tree-sitter>=0.25", "tree-sitter-cpp>=0.23"]
 
 [project.scripts]
@@ -39,3 +38,19 @@ wheel.py-api = "cp312"
 wheel.packages = ["src/gadren"]
 sdist.include = ["CMakeLists.txt", "native/**"]
 sdist.exclude = ["dev-docs/**", "build/**", "dist/**"]
+
+[tool.mypy]
+files = ["src", "tests", "tools"]
+python_version = "3.12"
+disallow_untyped_defs = true
+disallow_any_generics = true
+warn_unused_ignores = true
+
+# Check against the installed Python interfaces even without a py.typed marker.
+[[tool.mypy.overrides]]
+module = ["gryth.*", "gryth_pyrolyze.*", "gyldan_core.*", "gyldan_shared.*"]
+follow_untyped_imports = true
+
+[[tool.mypy.overrides]]
+module = ["psutil", "taut.*", "taut_shape.*"]
+ignore_missing_imports = true

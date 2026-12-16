@@ -1,7 +1,16 @@
 """Process confirmation dialogs. Only an explicit action button approves."""
 
+from __future__ import annotations
 
-def confirm_exit(backend, parent, row, force):
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QWidget
+
+    from .model import Row
+
+
+def confirm_exit(parent: QWidget, row: Row, force: bool) -> bool:
     # A process name is untrusted text. Keep it on one line and out of markup.
     name = "".join(c if c.isprintable() else "�" for c in row.name) or "Unnamed process"
     action = "Force terminate" if force else "Request exit"
@@ -15,59 +24,26 @@ def confirm_exit(backend, parent, row, force):
         if force
         else "The process can finish its work or decline the request."
     )
-    if backend == "qt6":
-        from PySide6.QtCore import Qt
-        from PySide6.QtWidgets import QMessageBox
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMessageBox
 
-        box = QMessageBox(parent)
-        try:
-            box.setWindowTitle(action)
-            box.setTextFormat(Qt.PlainText)
-            box.setText(question)
-            box.setInformativeText(detail)
-            box.setIcon(QMessageBox.Warning if force else QMessageBox.Question)
-            cancel = box.addButton(QMessageBox.Cancel)
-            role = QMessageBox.DestructiveRole if force else QMessageBox.AcceptRole
-            approve = box.addButton(action, role)
-            box.setDefaultButton(cancel)
-            box.setEscapeButton(cancel)
-            box.exec()
-            return box.clickedButton() is approve
-        finally:
-            box.deleteLater()
-    if backend == "tk":
-        from tkinter import simpledialog, ttk
-
-        class Confirm(simpledialog.Dialog):
-            def body(self, frame):
-                ttk.Label(frame, text=question, wraplength=390).pack(anchor="w", pady=6)
-                ttk.Label(frame, text=detail, wraplength=390).pack(anchor="w")
-
-            def buttonbox(self):
-                buttons = ttk.Frame(self)
-                buttons.pack(padx=12, pady=12, anchor="e")
-                cancel = ttk.Button(
-                    buttons, text="Cancel", command=self.cancel, default="active"
-                )
-                cancel.pack(side="left", padx=6)
-                ttk.Button(buttons, text=action, command=self.ok).pack(side="left")
-                self.initial_focus = cancel
-                self.bind("<Return>", self.cancel)
-                self.bind("<Escape>", self.cancel)
-
-            def apply(self):
-                self.result = True
-
-        return Confirm(parent, action).result is True
-    if backend == "appkit":
-        import AppKit
-
-        alert = AppKit.NSAlert.alloc().init()
-        alert.setMessageText_(question)
-        alert.setInformativeText_(detail)
-        alert.addButtonWithTitle_("Cancel")
-        approve = alert.addButtonWithTitle_(action)
-        if force and hasattr(approve, "setHasDestructiveAction_"):
-            approve.setHasDestructiveAction_(True)
-        return alert.runModal() == AppKit.NSAlertSecondButtonReturn
-    raise ValueError("No confirmation dialog available")
+    box = QMessageBox(parent)
+    try:
+        box.setWindowTitle(action)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(question)
+        box.setInformativeText(detail)
+        box.setIcon(QMessageBox.Icon.Warning if force else QMessageBox.Icon.Question)
+        cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        role = (
+            QMessageBox.ButtonRole.DestructiveRole
+            if force
+            else QMessageBox.ButtonRole.AcceptRole
+        )
+        approve = box.addButton(action, role)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is approve
+    finally:
+        box.deleteLater()

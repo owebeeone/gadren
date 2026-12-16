@@ -1,34 +1,44 @@
-"""Machine and process samples plotted by local receipt time on each desktop provider."""
+"""Machine and process samples plotted by local receipt time in Qt."""
+
+from __future__ import annotations
 
 import time
 from bisect import bisect_left
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import TYPE_CHECKING, cast
 
 from PIL import Image, ImageDraw, ImageFont
 
 from .appearance import mix
 
+if TYPE_CHECKING:
+    from gryth_pyrolyze.appearance import Theme
+    from pyrolyze.desktop import PanelItem as Item
 
-def _clock(timestamp, fine=False):
+    from ._types import Box, Point
+    from ._ui_types import Surface
+
+
+def _clock(timestamp: float, fine: bool = False) -> str:
     label = time.strftime("%H:%M:%S", time.localtime(timestamp))
     return label + (f".{int(timestamp * 1000) % 1000:03d}" if fine else "")
 
 
 @dataclass(frozen=True)
 class Series:
-    times: tuple
-    values: tuple
+    times: tuple[float, ...]
+    values: tuple[float | None, ...]
     maximum: float
     unit: str
-    cuts: tuple = ()
-    progress: tuple | None = None
-    targets: tuple = ()
-    cores: tuple = ()
+    cuts: tuple[int, ...] = ()
+    progress: tuple[int, int] | None = None
+    targets: tuple[Point, ...] = ()
+    cores: tuple[tuple[float, ...], ...] = ()
     per_process: bool = False
-    lines: tuple = ()
+    lines: tuple[tuple[str, Series], ...] = ()
 
-    def label(self, value):
+    def label(self, value: float | None) -> str:
         if value is None:
             return "Unavailable"
         if self.unit == "B/s":
@@ -51,7 +61,7 @@ class Series:
         return f"{value / 2**30:.2f}".rstrip("0").rstrip(".") + " GiB"
 
     @property
-    def period(self):
+    def period(self) -> str:
         if len(self.times) == 1:
             return f"{_clock(self.times[-1])}  ·  1 sample"
         fine = self.times[-1] - self.times[0] < 1
@@ -66,7 +76,7 @@ class PlotArea:
     top: float
     bottom: float
 
-    def index(self, x, y):
+    def index(self, x: float, y: float) -> int | None:
         if not (self.left - 1 <= x <= self.right + 1 and self.top <= y <= self.bottom):
             return None
         times = self.series.times
@@ -87,7 +97,7 @@ class PlotArea:
                     i -= 1
         return i
 
-    def target(self, x, y):
+    def target(self, x: float, y: float) -> Point | None:
         i = self.index(x, y)
         if (
             i is not None
@@ -98,7 +108,7 @@ class PlotArea:
             return self.series.targets[i]
         return None
 
-    def hover(self, x, y):
+    def hover(self, x: float, y: float) -> str:
         i = self.index(x, y)
         if i is None:
             return ""
@@ -106,7 +116,7 @@ class PlotArea:
             return "No recorded sample"
         return self.reading(i, self.series.values[i])
 
-    def reading(self, i, value):
+    def reading(self, i: int, value: float | None) -> str:
         times = self.series.times
         date = (
             time.strftime("%d %b  ", time.localtime(times[i]))
@@ -118,11 +128,20 @@ class PlotArea:
 
 
 @lru_cache(maxsize=32)
-def _font(size):
+def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default(size=size)
 
 
-def plot(series, width, height, theme, size, detail, *, background=False):
+def plot(
+    series: Series,
+    width: int,
+    height: int,
+    theme: Theme,
+    size: int,
+    detail: bool,
+    *,
+    background: bool = False,
+) -> Image.Image:
     w, h = width * 2, height * 2
     ink = theme.link if series.unit == "%" else theme.ok
     image = Image.new("RGB", (w, h), theme.window)
@@ -150,8 +169,8 @@ def plot(series, width, height, theme, size, detail, *, background=False):
                 (left, 2, left + (right - left) * completed / total, 12), 5, fill=ink
             )
         if not total and not background:
-            for x in range(left, right, 32):
-                draw.rectangle((x, 2, min(right, x + 16), 12), fill=ink)
+            for block in range(left, right, 32):
+                draw.rectangle((block, 2, min(right, block + 16), 12), fill=ink)
         top += 16
     image.info["plot_area"] = PlotArea(series, left / 2, right / 2, top / 2, bottom / 2)
     grid = mix(base, theme.border, 0.8)
@@ -168,17 +187,19 @@ def plot(series, width, height, theme, size, detail, *, background=False):
         ticks = max(1, int(span))
     labels_at = []
     for i in range(ticks + 1):
-        x = left + (right - left) * i / ticks
-        draw.line((x, top, x, bottom), grid, width=2)
+        tick_x = left + (right - left) * i / ticks
+        draw.line((tick_x, top, tick_x, bottom), grid, width=2)
         if i < ticks and (not span or right - left < 2 * label_width):
             continue
         if background:
-            labels_at.append((x / 2, (bottom + (14 if detail else 6)) / 2, i, ticks))
+            labels_at.append(
+                (tick_x / 2, (bottom + (14 if detail else 6)) / 2, i, ticks)
+            )
             continue
         label = _clock(start + span * i / ticks, fine)
         anchor = "lt" if not i else "rt" if i == ticks else "mt"
         draw.text(
-            (x, bottom + (14 if detail else 6)),
+            (tick_x, bottom + (14 if detail else 6)),
             label,
             anchor=anchor,
             font=font,
@@ -186,8 +207,8 @@ def plot(series, width, height, theme, size, detail, *, background=False):
         )
     if series.per_process and series.unit == "%" and ymax > 100:
         y = bottom - 100 / ymax * (bottom - top)
-        for x in range(left, right, 16):
-            draw.line((x, y, min(x + 9, right), y), theme.text, width=2)
+        for dash in range(left, right, 16):
+            draw.line((dash, y, min(dash + 9, right), y), theme.text, width=2)
         text = "100%"
         if right - left > 2 * font.getlength(text):
             draw.text(
@@ -216,7 +237,7 @@ def plot(series, width, height, theme, size, detail, *, background=False):
     breaks = set(series.cuts)
     breaks.update(i for i, point in enumerate(points) if point is None)
     for limit in (*sorted(breaks), len(points)):
-        segment = points[first:limit]
+        segment = cast(list[tuple[float, float]], points[first:limit])
         first = limit + int(limit < len(points) and points[limit] is None)
         if not segment:
             continue
@@ -239,7 +260,7 @@ def plot(series, width, height, theme, size, detail, *, background=False):
     return image
 
 
-def _step_image(item, diameter, theme):
+def _step_image(item: Item, diameter: int, theme: Theme) -> Image.Image:
     n = diameter * 2
     image = Image.new("RGB", (n, n), theme.window)
     draw = ImageDraw.Draw(image)
@@ -261,131 +282,51 @@ def _step_image(item, diameter, theme):
     return image
 
 
-def put_chart(surface, item, box):
+def put_chart(surface: Surface, item: Item, box: Box) -> None:
     x, y, w, h = box
     theme = surface.t
     detail = item.id == "detail-plot"
+    series = item.value
     if item.kind == "chart":
+        assert isinstance(series, Series)
         if not detail:
             y -= round(11 * surface.a.zoom)
             h += round(12 * surface.a.zoom)
         size = round(
             (24 if detail else 19) * surface.a.zoom * surface.a.font_scale / 10
         )
-        if surface.shell.desk.backend == "qt6":
-            from .qt_chart import put_plot
+        from .qt_chart import put_plot
 
-            put_plot(surface, item, (x, y, w, h), max(16, size), detail)
-            return
-        if item.value.lines:
-            from .metric_chart import draw_metrics
-
-            image = draw_metrics(item.value, w, h, theme, max(16, size))
-        elif item.value.cores:
-            from .core_chart import core_plot
-
-            image = core_plot(item.value, w, h, theme, max(16, size))
-        else:
-            image = plot(item.value, w, h, theme, max(16, size), detail)
-    else:
-        image = _step_image(item, w, theme)
+        put_plot(surface, item, (x, y, w, h), max(16, size), detail)
+        return
+    image = _step_image(item, w, theme)
     c = surface.controls.get(item.id)
     key = item.id
-    backend = surface.shell.desk.backend
-    interactive_plot = detail or (item.kind == "chart" and item.value.per_process)
-    button = item.action and not interactive_plot
+    from PySide6.QtCore import QSize, Qt
+    from PySide6.QtGui import QIcon, QImage, QPixmap
+    from PySide6.QtWidgets import QPushButton
 
-    def select(point):
-        if point is not None:
-            surface.invoke(key, point)
-
-    pick = select if interactive_plot and item.action else None
-    tip_size = max(15, round(17 * surface.a.zoom * surface.a.font_scale / 10))
-    if backend == "qt6":
-        from PySide6.QtCore import QSize, Qt
-        from PySide6.QtGui import QIcon, QImage, QPixmap
-        from PySide6.QtWidgets import QPushButton
-
-        # Charts are native widgets above. Only the round step buttons use icons.
-        if c is None:
-            c = QPushButton(surface.body)
-            c.clicked.connect(lambda: surface.invoke(key))
-            c.setCursor(Qt.PointingHandCursor)
-            c.show()
-        pixmap = QPixmap.fromImage(
-            QImage(image.tobytes(), w * 2, h * 2, w * 6, QImage.Format_RGB888)
-        )
-        pixmap.setDevicePixelRatio(2)
-        icon = QIcon(pixmap)
-        icon.addPixmap(pixmap, QIcon.Disabled)
-        c.setEnabled(item.enabled)
-        c.setIconSize(QSize(w, h))
-        c.setIcon(icon)
-        c.setStyleSheet(
-            f"QPushButton {{padding:0;border:0;background:transparent;border-radius:{w // 2}px}}"
-            f"QPushButton:hover,QPushButton:focus {{border:1px solid {theme.link}}}"
-        )
-        c.setGeometry(x, y, w, h)
-        c.setAccessibleName(surface.accessible(item))
-        c.setToolTip(surface.accessible(item))
-    elif backend == "tk":
-        import tkinter as tk
-
-        from PIL import ImageTk
-
-        if c is None:
-            c = tk.Label(
-                surface.body,
-                borderwidth=0,
-                highlightthickness=0,
-                takefocus=bool(item.action),
-            )
-            c.frame = surface.body.create_rectangle(0, 0, 0, 0, width=0)
-            c.slot = surface.body.create_window(x, y, anchor="nw", window=c)
-            if button:
-                for event in ("<ButtonRelease-1>", "<Return>", "<space>"):
-                    c.bind(event, lambda _: surface.invoke(key))
-        if item.kind == "chart":
-            from .chart_hover import tk_hover
-
-            tk_hover(c, image.info["plot_area"], theme, tip_size, pick)
-        c.chart = ImageTk.PhotoImage(
-            image.resize((w, h), Image.Resampling.LANCZOS), master=c
-        )
-        c.configure(
-            image=c.chart, cursor="hand2" if item.enabled and item.action else ""
-        )
-        surface.body.coords(c.slot, x, y)
-        surface.body.itemconfigure(c.slot, width=w, height=h)
-    else:
-        import AppKit as A
-        from pyrolyze_appkit.extensions.desktop import image as native_image
-
-        if c is None:
-            if button:
-                from pyrolyze_appkit.extensions.desktop import PyrolyzeDesktopAction
-
-                action = PyrolyzeDesktopAction.alloc().init()
-                action.key, action.surface = key, surface
-                surface.targets[key] = action
-                c = A.NSButton.buttonWithTitle_target_action_("", action, "fire:")
-                c.setBordered_(False)
-                c.setImagePosition_(A.NSImageOnly)
-            else:
-                from .chart_hover import appkit_chart
-
-                c = appkit_chart()
-            surface.body.addSubview_(c)
-        c.setFrame_(((x, y), (w, h)))
-        if item.kind == "chart":
-            from .chart_hover import appkit_hover
-
-            appkit_hover(
-                c, image.info["plot_area"], surface.targets, key, pick, tip_size
-            )
-        c.setAccessibilityLabel_(surface.accessible(item))
-        icon = native_image(image)
-        icon.setSize_((w, h))
-        c.setImage_(icon)
-        c.setEnabled_(item.enabled)
+    # Charts are native widgets above. Only the round step buttons use icons.
+    if c is None:
+        c = QPushButton(surface.body)
+        c.clicked.connect(lambda: surface.invoke(key))
+        c.setCursor(Qt.CursorShape.PointingHandCursor)
+        c.show()
+    assert isinstance(c, QPushButton)
+    pixmap = QPixmap.fromImage(
+        QImage(image.tobytes(), w * 2, h * 2, w * 6, QImage.Format.Format_RGB888)
+    )
+    pixmap.setDevicePixelRatio(2)
+    icon = QIcon(pixmap)
+    icon.addPixmap(pixmap, QIcon.Mode.Disabled)
+    c.setEnabled(item.enabled)
+    c.setIconSize(QSize(w, h))
+    c.setIcon(icon)
+    c.setStyleSheet(
+        f"QPushButton {{padding:0;border:0;background:transparent;border-radius:{w // 2}px}}"
+        f"QPushButton:hover,QPushButton:focus {{border:1px solid {theme.link}}}"
+    )
+    c.setGeometry(x, y, w, h)
+    c.setAccessibleName(surface.accessible(item))
+    c.setToolTip(surface.accessible(item))
     surface.controls[key] = c

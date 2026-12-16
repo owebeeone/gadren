@@ -1,5 +1,7 @@
 """Use a temporary home, offline package cache and a local SSH substitute."""
 
+from __future__ import annotations
+
 import os
 import re
 import shutil
@@ -15,7 +17,7 @@ from gadren.store import Reader, sessions
     os.name == "nt" or not os.environ.get("GADREN_TEST_WHEEL"),
     reason="needs POSIX, a built wheel and populated uv cache",
 )
-def test_offline_setup(tmp_path):
+def test_offline_setup(tmp_path: Path) -> None:
     cache = subprocess.check_output(["uv", "cache", "dir"], text=True).strip()
     env = dict(
         os.environ,
@@ -26,14 +28,14 @@ def test_offline_setup(tmp_path):
         UV_LINK_MODE="copy",
     )
     ssh = tmp_path / "ssh"
-    ssh.write_text(
-        "#!" + shutil.which("sh") + '\nfor last do :; done\nexec sh -c "$last"\n'
-    )
+    shell = shutil.which("sh")
+    assert shell is not None
+    ssh.write_text("#!" + shell + '\nfor last do :; done\nexec sh -c "$last"\n')
     ssh.chmod(0o700)
     env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
     assert shutil.which("ssh", path=env["PATH"]) == str(ssh)
 
-    def invoke(mode, *options):
+    def invoke(mode: str, *options: str) -> str:
         return subprocess.check_output(
             ["gadren", mode, "--ssh", "fixture.invalid", *options],
             text=True,
@@ -43,7 +45,9 @@ def test_offline_setup(tmp_path):
 
     wheel = Path(env["GADREN_TEST_WHEEL"]).resolve()
     answer = invoke("install", "--wheel", str(wheel))
-    identity = re.search(r"Remote environment ([0-9a-f]{32})", answer)[1]
+    match = re.search(r"Remote environment ([0-9a-f]{32})", answer)
+    assert match is not None
+    identity = match[1]
     root = tmp_path / "recordings"
     invoke(
         "monitor",
@@ -56,6 +60,7 @@ def test_offline_setup(tmp_path):
         str(root),
     )
     with Reader(root, sessions(root)[0]) as reader:
-        assert reader.read().sample.seq == 1
+        sample = reader.read().sample
+        assert sample is not None and sample.seq == 1
     invoke("remove", "--environment", identity)
     assert not (tmp_path / ".gadren-environments" / identity).exists()

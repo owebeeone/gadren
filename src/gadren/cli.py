@@ -1,5 +1,7 @@
 """One application. Monitoring is independent of tool bindings."""
 
+from __future__ import annotations
+
 import argparse
 import sys
 from importlib.metadata import version
@@ -9,14 +11,14 @@ from .feed import Monitor, destination, serve
 from .store import Machine, default_store, sessions
 
 
-def positive(value):
+def positive(value: str) -> int:
     n = int(value)
     if n <= 0:
         raise argparse.ArgumentTypeError("expected a positive integer")
     return n
 
 
-def main():
+def main() -> int:
     p = argparse.ArgumentParser(prog="gadren", description="Gadren Task Manager")
     p.add_argument("--version", action="version", version=version("gadren"))
     p.add_argument(
@@ -63,7 +65,7 @@ def main():
         default=[],
         help="enable a trusted installed gryth.plugins entry point by name",
     )
-    p.add_argument("--backend", choices=("qt6", "tk", "appkit"), default="qt6")
+    p.add_argument("--backend", choices=("qt6",), help=argparse.SUPPRESS)
     p.add_argument("--interval", type=float, help="seconds per sample")
     p.add_argument("--bucket", type=positive, help="bucket duration in seconds")
     p.add_argument("--max-age", type=positive, help="retained seconds")
@@ -125,13 +127,13 @@ def main():
             args.ssh = destination(saved.host)
             args.environment = saved.environment
     if args.mode == "sessions":
-        for name in sessions(root):
+        for session_name in sessions(root):
             if args.usage:
                 from .store import usage
 
-                print(name, usage(root, name))
+                print(session_name, usage(root, session_name))
             else:
-                print(name)
+                print(session_name)
         return 0
     plugins = []
     if args.plugin:
@@ -151,11 +153,11 @@ def main():
 
             from .desktop import run
 
-            load_desktop_backend(args.backend)
+            load_desktop_backend("qt6")
         if args.mode == "view":
             names = sessions(root)
-            name = args.session or (names[0] if names else None)
-            if name not in names:
+            name: str | None = args.session or (names[0] if names else None)
+            if name is None or name not in names:
                 p.error("recording unavailable. Run gadren monitor first")
         else:
             machine = Machine(
@@ -180,11 +182,9 @@ def main():
                     print(monitor.error, file=sys.stderr)
                     return 1
                 return 0
-        return run(
-            root, name, args.backend, plugins=plugins, view_only=args.mode == "view"
-        )
+        return run(root, name, plugins=plugins, view_only=args.mode == "view")
     except ModuleNotFoundError as exc:
-        p.error(f"Missing {exc.name}. Install gadren[desktop] or your backend extra.")
+        p.error(f"Missing {exc.name}. Install gadren[desktop] for Qt 6.")
     except KeyboardInterrupt:
         return 130
     finally:

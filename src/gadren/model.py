@@ -1,8 +1,14 @@
 """The same ordered reducer handles local capture, SSH and history replay."""
 
+from __future__ import annotations
+
 import math
+from typing import TYPE_CHECKING, Any
 
 import msgspec
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 class Row(msgspec.Struct, frozen=True):
@@ -68,7 +74,7 @@ class Snapshot(msgspec.Struct, frozen=True):
 class Change(msgspec.Struct, frozen=True):
     pid: int
     birth: int
-    values: dict
+    values: dict[str, Any]
 
 
 class Batch(msgspec.Struct, frozen=True):
@@ -87,11 +93,13 @@ class Batch(msgspec.Struct, frozen=True):
     namespaces: dict[str, NamespaceTraffic] = msgspec.field(default_factory=dict)
     system_io: SystemIO = SystemIO()
 
-    def copy(self, **kwargs):
+    def copy(self, **kwargs: Any) -> Batch:
         return msgspec.structs.replace(self, **kwargs)
 
 
-def difference(previous: Snapshot | None, current: Snapshot, touched=None) -> Batch:
+def difference(
+    previous: Snapshot | None, current: Snapshot, touched: Iterable[int] | None = None
+) -> Batch:
     old = previous.rows if previous else {}
     adds, changes, exits = [], [], []
     # The native adapter reports every changed or removed PID. A portable
@@ -139,7 +147,7 @@ def difference(previous: Snapshot | None, current: Snapshot, touched=None) -> Ba
     )
 
 
-def validate(row: Row):
+def validate(row: Row) -> None:
     if (
         row.pid < 0
         or row.pid > 2**32 - 1

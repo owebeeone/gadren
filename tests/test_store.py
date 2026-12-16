@@ -1,11 +1,24 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from nacl.public import PrivateKey
 
 from gadren.model import Row, Snapshot, difference
 from gadren.protection import protect
 from gadren.store import Machine, Reader, Recorder
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from pathlib import Path
 
-def test_history(tmp_path):
+    from pytest import MonkeyPatch
+
+    from gadren.recording_schema import Publication
+    from gadren.recording_schema import State as RecordingState
+
+
+def test_history(tmp_path: Path) -> None:
     key = PrivateKey.generate()
     sealed = protect(
         bytes(key.public_key), "boot", 42, 1, {"arguments": ["FakeSecret449"]}
@@ -32,7 +45,8 @@ def test_history(tmp_path):
             assert r.read(now=104).gap
             assert r.read(now=106, offset=2).sample is None
     with Reader(tmp_path, rec.name) as r:
-        assert r.read(now=105).sample.epoch == "b"
+        sample = r.read(now=105).sample
+        assert sample is not None and sample.epoch == "b"
         assert not r.read(now=105).live(105)
         assert r.read(now=112).sample is None
     assert pinned.sample == a
@@ -43,11 +57,11 @@ def test_history(tmp_path):
     )
 
 
-def test_size_expiry_and_watch(tmp_path):
+def test_size_expiry_and_watch(tmp_path: Path) -> None:
     import asyncio
     from contextlib import aclosing
 
-    async def exercise():
+    async def exercise() -> None:
         with (
             Recorder(tmp_path, Machine(size=420)) as rec,
             Reader(tmp_path, rec.name) as reader,
@@ -70,7 +84,7 @@ def test_size_expiry_and_watch(tmp_path):
     asyncio.run(exercise())
 
 
-def test_stale_while_monitor_silent(tmp_path):
+def test_stale_while_monitor_silent(tmp_path: Path) -> None:
     with Recorder(tmp_path, Machine()) as rec, Recorder(tmp_path, Machine()) as other:
         snap = Snapshot("first", 0, 100, 10, 1000, 300, {4: Row(4, 10, "fake")})
         rec.append(difference(None, snap), "boot", 10)
@@ -90,13 +104,13 @@ def test_stale_while_monitor_silent(tmp_path):
             assert not v.exits and v.gaps == 1
 
 
-def test_uncertain_commit(tmp_path, monkeypatch):
+def test_uncertain_commit(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     with Recorder(tmp_path, Machine()) as rec:
         snap = Snapshot("first", 0, 100, 10, 1000, 300, {})
         original = rec._publish
 
-        def ambiguous(*args):
-            original(*args)
+        def ambiguous(payload: Publication, state: RecordingState) -> None:
+            original(payload, state)
             raise OSError("simulated lost result")
 
         monkeypatch.setattr(rec, "_publish", ambiguous)
@@ -107,7 +121,7 @@ def test_uncertain_commit(tmp_path, monkeypatch):
             assert reader.read(1).sample is None
 
 
-def test_rotation_both_limits_and_replay(tmp_path):
+def test_rotation_both_limits_and_replay(tmp_path: Path) -> None:
     with Recorder(tmp_path, Machine(bucket=2, age=10, size=1200)) as rec:
         prev = None
         for i in range(12):
@@ -117,13 +131,14 @@ def test_rotation_both_limits_and_replay(tmp_path):
         with Reader(tmp_path, rec.name) as reader:
             assert reader.read(now=111).logical <= 1200
             assert reader.read(now=111, offset=11).sample is None
-            assert reader.read(now=111, offset=1).sample.rows[6].rss == 10
+            previous = reader.read(now=111, offset=1).sample
+            assert previous is not None and previous.rows[6].rss == 10
     with Reader(tmp_path, rec.name) as fresh:
         assert fresh.read(now=112).sample == snap
         assert fresh.read(now=121).sample is None
 
 
-def test_machine_history_overlaps_and_retention(tmp_path):
+def test_machine_history_overlaps_and_retention(tmp_path: Path) -> None:
     import threading
     import time
 
@@ -134,7 +149,7 @@ def test_machine_history_overlaps_and_retention(tmp_path):
 
     now = int(time.time())
 
-    def write(rec, offsets):
+    def write(rec: Recorder, offsets: Iterable[float]) -> None:
         prev = None
         for seq, offset in enumerate(offsets):
             current = Snapshot("test", seq, seq + 1, 12, 100, 41, {})
@@ -157,20 +172,22 @@ def test_machine_history_overlaps_and_retention(tmp_path):
         assert ordered.pop(0) == position(live)
         current = live
         for offset, rec in [(-10, one), (-30, two), (-30, one), (-40, two), (-50, one)]:
-            current, skipped = query(tmp_path, current)
+            earlier, skipped = query(tmp_path, current)
+            assert earlier is not None
+            current = earlier
             assert not skipped and not current.live()
             assert (current.received, current.recording) == (now + offset, rec.name)
             assert ordered.pop(0) == position(current)
         assert not ordered
         assert query(tmp_path, current) == (None, False)
         closest, _ = query(tmp_path, live, until=now - 31)
-        assert closest.received == now - 40
+        assert closest is not None and closest.received == now - 40
         s = State(Live(tmp_path, two.name), latest=live)
         s.seek(live.version, remote.name)
         assert s.blocked and not s.history
 
 
-def test_graph_windows_use_time_across_recordings(tmp_path):
+def test_graph_windows_use_time_across_recordings(tmp_path: Path) -> None:
     import threading
     import time
 
@@ -178,7 +195,7 @@ def test_graph_windows_use_time_across_recordings(tmp_path):
 
     now = int(time.time())
 
-    def write(offsets):
+    def write(offsets: Iterable[float]) -> str:
         with Recorder(tmp_path, Machine(bucket=300)) as writer:
             previous = None
             for seq, offset in enumerate(offsets):

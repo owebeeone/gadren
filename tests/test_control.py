@@ -1,6 +1,9 @@
+from __future__ import annotations
+
 import subprocess
 import sys
 import time
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -8,8 +11,15 @@ from gadren.collector import Sampler
 from gadren.control import act
 from gadren.store import Machine, View
 
+if TYPE_CHECKING:
+    from pathlib import Path
 
-def test_binding():
+    from pytest import MonkeyPatch
+
+    from gadren.model import Row
+
+
+def test_binding() -> None:
     with subprocess.Popen(
         [sys.executable, "-I", "-c", "import time; time.sleep(15)"], env={}
     ) as child:
@@ -18,7 +28,7 @@ def test_binding():
             sample = sampler.sample()
             row = sample.rows[child.pid]
 
-            def view(offset=0):
+            def view(offset: int = 0) -> View:
                 return View(
                     Machine(),
                     "recording",
@@ -48,7 +58,7 @@ def test_binding():
                 child.terminate()
 
 
-def test_force_and_reused_identity(tmp_path):
+def test_force_and_reused_identity(tmp_path: Path) -> None:
     import msgspec
 
     from gadren.live import Live
@@ -82,7 +92,7 @@ def test_force_and_reused_identity(tmp_path):
                     rows=sample.rows | {row.pid: replacement},
                 )
 
-                def replace_before_confirm(target, force):
+                def replace_before_confirm(target: Row, force: bool) -> bool:
                     assert target == row and force
                     rec.append(difference(sample, updated), sampler.boot)
                     return True
@@ -100,7 +110,7 @@ def test_force_and_reused_identity(tmp_path):
                 child.terminate()
 
 
-def test_denied_never_escalates(monkeypatch, tmp_path):
+def test_denied_never_escalates(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
     from gadren.live import Live
     from gadren.model import Row, Snapshot, difference
     from gadren.panels import State
@@ -108,7 +118,7 @@ def test_denied_never_escalates(monkeypatch, tmp_path):
 
     attempts = []
 
-    def deny(view, pid, birth, *, force, confirmed):
+    def deny(view: View, pid: int, birth: int, *, force: bool, confirmed: bool) -> None:
         attempts.append(force)
         raise PermissionError
 

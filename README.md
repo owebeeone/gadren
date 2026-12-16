@@ -11,26 +11,26 @@ and the CPU acceptance gates are outstanding. See
 ## Start here
 
 From this repository, build for CPython 3.12 or later with a C++17 toolchain
-on macOS. The base package runs headless. Install the desktop extra for Qt,
-or the tk extra with a Python that includes Tk.
+on macOS. The base package runs headless. The desktop uses Qt 6.
+Install the desktop extra to run the viewer.
 
 ```sh
 uv venv --python 3.12
 source .venv/bin/activate
-uv pip install '.[desktop,tk]'
+uv pip install '.[desktop]'
 gadren --metrics-only
 ```
 
 In an already installed environment, start directly with `gadren --metrics-only`.
 This records process names, IDs and resource use without reading arguments,
 environment variables or executable paths. Use `gadren` to include protected
-details. Use `gadren --backend tk` to select Tk. On Windows use the activation
+details. On Windows use the activation
 script in the environment's Scripts directory.
 
 - Scroll through every matching process with the wheel, trackpad or scrollbar.
   Filter by name or PID and click a heading to sort. A live update keeps your
   scroll position. Changing the filter or sort starts at the top.
-  In Qt and Tk, drag the bottom scrollbar to browse additional sortable
+  Drag the bottom scrollbar to browse additional sortable
   columns while PID and process name stay in view. Disk bytes, network
   bytes, packets and idle wake-ups here are recorded counters. An em dash
   indicates an unavailable reading. Parent PID and group ID describe the
@@ -281,12 +281,17 @@ Plugins run with the viewer's permissions. Capture adapters ship in Gadren.
 
 ```sh
 uv build
-uv pip install '.[desktop,tk,test]'
+uv pip install '.[desktop,test,typecheck]'
+python -m mypy
 python -m pytest -q
 python tools/measure.py --seconds 30
 python tools/measure.py --backend qt6 --seconds 30
 python tools/measure_panels.py
 ```
+
+The type check covers the package, tests and benchmark tools. It uses the
+installed Gryth and Gyldan sources and allows missing stubs for
+psutil and TAUT. The checker is an optional development dependency.
 
 The panel replay isolates viewer work using 12 logical CPUs and 930 synthetic
 processes in an offscreen Qt desktop. It checks that the CPU Cores graph

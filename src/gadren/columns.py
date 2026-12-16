@@ -1,5 +1,13 @@
 """Process columns. The first two stay pinned as a pane scrolls by field."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+
 COLUMNS = {
     "pid": "PID",
     "name": "Process",
@@ -26,7 +34,9 @@ TEXT = {"name", "username", "kind"}
 SCROLL = tuple(COLUMNS)[2:]
 
 
-def window(width, zoom, scale, offset):
+def window(
+    width: int, zoom: float, scale: float, offset: int
+) -> tuple[int, tuple[str, ...]]:
     font = max(9, round(13.2 * zoom * scale / 10))
     count = min(
         len(SCROLL), max(2, (width - round(40 * zoom) - 16 * font) // (9 * font + 20))
@@ -35,7 +45,7 @@ def window(width, zoom, scale, offset):
     return start, ("pid", "name", *SCROLL[start : start + count])
 
 
-def sizes(fields, available, size, gap):
+def sizes(fields: Sequence[str], available: int, size: int, gap: int) -> list[int]:
     widths = [round(4.6 * size) + 12, 0]
     for key in fields[2:]:
         em = {"cpu": 5.1, "rss": 5.8}.get(key, 8.2)

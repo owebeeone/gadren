@@ -1,11 +1,22 @@
 """Aligned metric plots for one machine or one process lifetime."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from PIL import Image, ImageDraw
 
 from .appearance import mix
 from .chart import PlotArea, _clock, _font
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from gryth_pyrolyze.appearance import Theme
+
+    from ._types import Point
+    from .chart import Series
 
 NAMES = {
     "cpu": "CPU",
@@ -24,7 +35,10 @@ NAMES = {
 }
 
 
-def colour(theme, key):
+type Lines = tuple[tuple[str, Series], ...]
+
+
+def colour(theme: Theme, key: str) -> str:
     # Keep a metric's colour stable across selections.
     accents = (
         theme.link,
@@ -44,8 +58,8 @@ def colour(theme, key):
     return mix(accents[list(NAMES).index(key)], theme.text, 0.13)
 
 
-def groups(series):
-    units = {}
+def groups(series: Series) -> list[list[tuple[str, Series]]]:
+    units: dict[str, list[tuple[str, Series]]] = {}
     for key, line in series.lines:
         units.setdefault(line.unit, []).append((key, line))
     return list(units.values())
@@ -53,17 +67,17 @@ def groups(series):
 
 @dataclass(frozen=True)
 class MetricAreas:
-    areas: tuple
-    lines: tuple
+    areas: tuple[tuple[PlotArea, Lines], ...]
+    lines: Lines
 
-    def hit(self, x, y):
+    def hit(self, x: float, y: float) -> tuple[int | None, Lines]:
         for area, lines in self.areas:
             i = area.index(x, y)
             if i is not None:
                 return i, lines
         return None, ()
 
-    def target(self, x, y):
+    def target(self, x: float, y: float) -> Point | None:
         i, lines = self.hit(x, y)
         if i is not None and i >= 0:
             for _, line in lines:
@@ -71,7 +85,7 @@ class MetricAreas:
                     return line.targets[i]
         return None
 
-    def hover(self, x, y):
+    def hover(self, x: float, y: float) -> str:
         i, _ = self.hit(x, y)
         if i is None:
             return ""
@@ -87,7 +101,7 @@ class MetricAreas:
             ]
         )
 
-    def cursor(self, x, y):
+    def cursor(self, x: float, y: float) -> int | None:
         i, _ = self.hit(x, y)
         if i is None or i < 0:
             return None
@@ -101,7 +115,15 @@ class MetricAreas:
         )
 
 
-def draw_metrics(series, width, height, theme, size, *, background=False):
+def draw_metrics(
+    series: Series,
+    width: int,
+    height: int,
+    theme: Theme,
+    size: int,
+    *,
+    background: bool = False,
+) -> Image.Image:
     w, h = width * 2, height * 2
     image = Image.new("RGB", (w, h), theme.window)
     draw = ImageDraw.Draw(image)
@@ -112,14 +134,14 @@ def draw_metrics(series, width, height, theme, size, *, background=False):
     stacked = len(groups_by_unit) > 2
     panes = [[group] for group in groups_by_unit] if stacked else [groups_by_unit]
 
-    def axis(group):
+    def axis(group: Sequence[tuple[str, Series]]) -> tuple[float, list[str]]:
         maximum = max(line.maximum for _, line in group)
         unit = group[0][1].unit
         if unit == "threads":
             maximum = max(4, 4 * ((maximum + 3) // 4))
         return maximum, [group[0][1].label(maximum * i / 4) for i in range(5)]
 
-    def margin(group):
+    def margin(group: Sequence[tuple[str, Series]]) -> int:
         return int(max(font.getlength(s) for s in axis(group)[1])) + 26
 
     left = min(int(w * 0.32), max(margin(g) for g in groups_by_unit))
@@ -140,7 +162,7 @@ def draw_metrics(series, width, height, theme, size, *, background=False):
     start, end = series.times[0], series.times[-1]
     span = end - start
 
-    def xcoord(t):
+    def xcoord(t: float) -> float:
         return left + (right - left) * (t - start) / span if span else right
 
     areas = []
@@ -225,9 +247,11 @@ def draw_metrics(series, width, height, theme, size, *, background=False):
             for key, line in group:
                 ink = colour(theme, key)
                 cuts = set(line.cuts)
-                segment = []
+                segment: list[tuple[float, float]] = []
 
-                def flush(segment=segment, ink=ink):
+                def flush(
+                    segment: list[tuple[float, float]] = segment, ink: str = ink
+                ) -> None:
                     if len(segment) > 1:
                         draw.line(segment, ink, 4, joint="curve")
                     if segment:
@@ -246,6 +270,8 @@ def draw_metrics(series, width, height, theme, size, *, background=False):
                         )
                 flush()
     if background:
-        image.info.update(ticks=labels_at, limits=limits, label_size=font.size)
+        image.info.update(
+            ticks=labels_at, limits=limits, label_size=getattr(font, "size", size)
+        )
     image.info["plot_area"] = MetricAreas(tuple(areas), series.lines)
     return image

@@ -1,7 +1,9 @@
 """TAUT StreamPush over a bounded binary pipe. Every launch needs a new Full."""
 
+from __future__ import annotations
+
 import time
-from typing import BinaryIO
+from typing import IO, TYPE_CHECKING
 
 import msgspec
 from taut.ir.dsl import (
@@ -26,6 +28,11 @@ from taut_shape.tool import framing
 
 from .model import FIELDS, Batch, Change, NamespaceTraffic, Row, SystemIO
 
+if TYPE_CHECKING:
+    from taut.ir.model import Schema
+
+    from ._types import Fields
+
 VERSION = 2
 MAX_FRAME = 1024 * 1024
 MAX_BATCH = 32 * MAX_FRAME
@@ -39,7 +46,12 @@ RELATION_TYPES = (INT, INT)
 assert len(FIELDS) == len(TYPES) + len(EXTRA_TYPES) + len(RELATION_TYPES)
 
 
-def _schema(cores, extended=False, relations=False, system_io=False):
+def _schema(
+    cores: bool,
+    extended: bool = False,
+    relations: bool = False,
+    system_io: bool = False,
+) -> Schema:
     types = TYPES + EXTRA_TYPES if extended else TYPES
     if relations:
         types += RELATION_TYPES
@@ -148,7 +160,7 @@ SCHEMAS = {
 SCHEMA = SCHEMAS[True, True, True, True]
 
 
-def _push(out: BinaryIO, name: str, values: dict):
+def _push(out: IO[bytes], name: str, values: Fields) -> None:
     payload = codec.encode(SCHEMA, name, values)
     body = codec.encode(stream.SCHEMA, "StreamPush", {"payload": payload})
     if len(body) + 1 > MAX_FRAME:
@@ -157,8 +169,8 @@ def _push(out: BinaryIO, name: str, values: dict):
     out.flush()
 
 
-def _read(source: BinaryIO, name: str):
-    def exact(n):
+def _read(source: IO[bytes], name: str) -> Fields:
+    def exact(n: int) -> bytearray:
         buf = bytearray()
         while len(buf) < n:
             part = source.read(n - len(buf))
@@ -180,7 +192,7 @@ def _read(source: BinaryIO, name: str):
         raise ValueError("invalid TAUT frame") from None
 
 
-def start(out, key: bytes, interval_ms: int):
+def start(out: IO[bytes], key: bytes, interval_ms: int) -> None:
     _push(
         out,
         "Start",
@@ -196,7 +208,7 @@ def start(out, key: bytes, interval_ms: int):
     )
 
 
-def read_start(source):
+def read_start(source: IO[bytes]) -> Fields:
     cfg = _read(source, "Start")
     if (
         cfg["version"] != VERSION
@@ -207,7 +219,9 @@ def read_start(source):
     return cfg
 
 
-def hello(out, epoch, boot, build, interval_ms, platform):
+def hello(
+    out: IO[bytes], epoch: str, boot: str, build: str, interval_ms: int, platform: str
+) -> None:
     _push(
         out,
         "Hello",
@@ -222,7 +236,7 @@ def hello(out, epoch, boot, build, interval_ms, platform):
     )
 
 
-def read_hello(source, interval_ms):
+def read_hello(source: IO[bytes], interval_ms: int) -> Fields:
     header = _read(source, "Hello")
     if (
         header["version"] != VERSION
@@ -236,15 +250,15 @@ def read_hello(source, interval_ms):
 
 
 def send(
-    out,
-    batch,
-    chunk=CHUNK,
+    out: IO[bytes],
+    batch: Batch,
+    chunk: int = CHUNK,
     *,
-    cores=True,
-    extended=True,
-    relations=True,
-    system_io=True,
-):
+    cores: bool = True,
+    extended: bool = True,
+    relations: bool = True,
+    system_io: bool = True,
+) -> None:
     relations = extended and relations
     keys = (
         FIELDS
@@ -287,9 +301,9 @@ def send(
         )
 
 
-def receive(source) -> Batch:
+def receive(source: IO[bytes]) -> Batch:
     data = bytearray()
-    deadline = None
+    deadline = 0.0
     for i in range(MAX_PARTS):
         part = _read(source, "Part")
         header = (part["epoch"], part["seq"], part["parts"])

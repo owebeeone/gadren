@@ -1,12 +1,14 @@
 """Parse every C++ adapter regardless of the current build target."""
 
+from __future__ import annotations
+
 from pathlib import Path
 
 import tree_sitter_cpp
 from tree_sitter import Language, Parser
 
 
-def test_braces():
+def test_braces() -> None:
     parser = Parser(Language(tree_sitter_cpp.language()))
     for path in Path("native").glob("*.cpp"):
         source = path.read_bytes()
@@ -34,6 +36,7 @@ def test_braces():
                 body = node.child_by_field_name(
                     "consequence" if node.type == "if_statement" else "body"
                 )
+                assert body is not None
                 assert body.type == "compound_statement", (path, body.start_point)
             elif node.type == "else_clause":
                 assert node.named_children[-1].type in (

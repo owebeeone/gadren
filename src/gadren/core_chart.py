@@ -1,15 +1,24 @@
 """Small multiples for logical CPUs, all using the total's time axis."""
 
+from __future__ import annotations
+
 import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from PIL import Image, ImageDraw
 
 from .appearance import mix
 from .chart import PlotArea, _font, plot
 
+if TYPE_CHECKING:
+    from gryth_pyrolyze.appearance import Theme
 
-def grid_layout(series, width, size):
+    from ._types import Point
+    from .chart import Series
+
+
+def grid_layout(series: Series, width: int, size: int) -> tuple[int, int, int]:
     count = max(map(len, series.cores))
     # Prefer full rows near a square, within the available label width.
     capacity = max(1, int(width / (size * 6)))
@@ -28,14 +37,14 @@ class CoreAreas:
     total: PlotArea
     tiles: tuple[PlotArea, ...]
 
-    def _hit(self, x, y):
+    def _hit(self, x: float, y: float) -> tuple[int | None, int | None]:
         for core, area in enumerate(self.tiles):
             i = area.index(x, y)
             if i is not None:
                 return core, i
         return None, self.total.index(x, y)
 
-    def target(self, x, y):
+    def target(self, x: float, y: float) -> Point | None:
         core, i = self._hit(x, y)
         if i is None or i < 0:
             return None
@@ -44,7 +53,7 @@ class CoreAreas:
             return None
         return series.targets[i] if series.targets else None
 
-    def hover(self, x, y):
+    def hover(self, x: float, y: float) -> str:
         core, i = self._hit(x, y)
         if i is None:
             return ""
@@ -58,7 +67,15 @@ class CoreAreas:
         return f"CPU {core}  ·  " + self.total.reading(i, series.cores[i][core])
 
 
-def core_plot(series, width, height, theme, size, *, background=False):
+def core_plot(
+    series: Series,
+    width: int,
+    height: int,
+    theme: Theme,
+    size: int,
+    *,
+    background: bool = False,
+) -> Image.Image:
     columns, rows, _ = grid_layout(series, width, size)
     total_height = max(6 * size, round(height * 1.35 / (rows + 1.35)))
     total = plot(series, width, total_height, theme, size, True, background=background)
@@ -100,7 +117,7 @@ def core_plot(series, width, height, theme, size, *, background=False):
 
         if background:
             continue
-        segment = []
+        segment: list[tuple[float, float]] = []
         for i, (fraction, values) in enumerate(
             zip(fractions, series.cores, strict=True)
         ):
@@ -116,16 +133,22 @@ def core_plot(series, width, height, theme, size, *, background=False):
                 )
         _trace(draw, segment, bottom, fill, theme.link)
         if segment:
-            x, y = segment[-1]
-            draw.ellipse((x - 4, y - 4, x + 4, y + 4), fill=theme.link)
+            px, py = segment[-1]
+            draw.ellipse((px - 4, py - 4, px + 4, py + 4), fill=theme.link)
     if background:
         image.info["ticks"] = total.info["ticks"]
-        image.info["tile_font"] = font.size
+        image.info["tile_font"] = getattr(font, "size", size)
     image.info["plot_area"] = CoreAreas(total.info["plot_area"], tuple(areas))
     return image
 
 
-def _trace(draw, points, bottom, fill, ink):
+def _trace(
+    draw: ImageDraw.ImageDraw,
+    points: list[tuple[float, float]],
+    bottom: int,
+    fill: str,
+    ink: str,
+) -> None:
     if len(points) == 1:
         x, y = points[0]
         draw.ellipse((x - 3, y - 3, x + 3, y + 3), fill=ink)

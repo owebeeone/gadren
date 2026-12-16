@@ -1,10 +1,13 @@
 """Publish independent time buckets through a live directory."""
 
+from __future__ import annotations
+
 import copy
 import time
 import uuid
 from contextlib import AbstractContextManager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import msgspec
 from gyldan_core import HandleEnum
@@ -32,9 +35,16 @@ from .records import (
     write_rows,
 )
 
+if TYPE_CHECKING:
+    from gyldan_shared import CoreHandle
 
-class Recorder(AbstractContextManager):
-    def __init__(self, root: Path, machine: Machine):
+    from ._types import Fields, NamespaceMap
+    from .model import Snapshot
+    from .records import ActiveProcess
+
+
+class Recorder(AbstractContextManager["Recorder"]):
+    def __init__(self, root: Path, machine: Machine) -> None:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.name = f"gadren-{time.time_ns()}-{uuid.uuid4().hex[:8]}"
         self.catalog = Catalog(root)
@@ -42,15 +52,15 @@ class Recorder(AbstractContextManager):
         self.h = self.db.get_handle("main")
         self.machine = machine
         self.state = State()
-        self.current = None
-        self.last = None
-        self.publication = None
-        self.epochs = set()
-        self.active = {}
-        self.namespaces = {}
+        self.current: Snapshot | None = None
+        self.last: Batch | None = None
+        self.publication: Publication | None = None
+        self.epochs: set[str] = set()
+        self.active: dict[int, ActiveProcess] = {}
+        self.namespaces: NamespaceMap = {}
         self.boot = ""
-        self.sample_fields = {}
-        self.data = None
+        self.sample_fields: Fields = {}
+        self.data: CoreHandle | None = None
         # Keep all concepts and the live directory on main. Each time
         # bucket inherits them while owning its own sample and process data.
         with self.h.transaction():
@@ -70,7 +80,7 @@ class Recorder(AbstractContextManager):
             )
             self.session = self.h.create_record("Session", _session_values(self.state))
 
-    def configure(self, machine):
+    def configure(self, machine: Machine) -> None:
         with self.h.transaction():
             set_changes(
                 self.h,
@@ -80,7 +90,7 @@ class Recorder(AbstractContextManager):
             )
         self.machine = machine
 
-    def mark(self, status):
+    def mark(self, status: str) -> None:
         if self.state.status == status:
             return
         proposed = msgspec.structs.replace(self.state, status=status)
@@ -95,9 +105,10 @@ class Recorder(AbstractContextManager):
             )
         self.state = proposed
 
-    def _publish(self, payload, state):
+    def _publish(self, payload: Publication, state: State) -> None:
         bucket = state.buckets[-1]
         rotate = bucket.first == state.version
+        assert self.data is not None
         if self.data.change < state.child_change:
             with self.data.transaction():
                 if rotate:
@@ -137,7 +148,10 @@ class Recorder(AbstractContextManager):
                 )
                 # The list index is the OS logical CPU number. A fresh
                 # overlay needs every element even when values match.
-                prior = () if rotate else self.current.cpu_per_core
+                prior: tuple[float, ...] = ()
+                if not rotate:
+                    assert self.current is not None
+                    prior = self.current.cpu_per_core
                 cores = payload.current.cpu_per_core
                 for index in reversed(range(len(cores), len(prior))):
                     self.data.remove(bucket.sample, "cpu_per_core", key=index)
@@ -169,11 +183,12 @@ class Recorder(AbstractContextManager):
                 _session_values(state),
             )
 
-    def _commit(self, payload, state):
+    def _commit(self, payload: Publication, state: State) -> None:
         bucket = state.buckets[-1]
         if bucket.first == state.version:
             self.data = self.h.create_handle(HandleEnum.OVERLAY)
             bucket.handle = self.data.get_id()
+        assert self.data is not None
         state.child_change = self.data.change + 1
         for attempt in range(3):
             try:
@@ -206,7 +221,7 @@ class Recorder(AbstractContextManager):
                     ) from None
                 time.sleep(0.05 * (2**attempt))
 
-    def append(self, batch: Batch, boot: str, received=None):
+    def append(self, batch: Batch, boot: str, received: float | None = None) -> None:
         if self.last == batch and self.state.status == "recording":
             return
         old = self.current
@@ -277,6 +292,7 @@ class Recorder(AbstractContextManager):
         _publications[payload.fields["commit_id"]] = payload
         self._commit(payload, state)
         self.publication = payload
+        assert payload.staged is not None
         self.active = payload.staged
         self.namespaces = payload.namespaces
         self.sample_fields = payload.fields
@@ -286,7 +302,7 @@ class Recorder(AbstractContextManager):
         self.last = batch
         self.epochs.add(batch.epoch)
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: object) -> None:
         try:
             if exc[0] is None:
                 self.mark("stopped")

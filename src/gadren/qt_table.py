@@ -1,16 +1,40 @@
 """Qt virtual table for a Gadren panel. No controls are allocated per row."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
+
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor, QFontMetrics
-from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QScrollBar, QTableView
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QHeaderView,
+    QLabel,
+    QScrollBar,
+    QTableView,
+)
 
 from .appearance import button_style, label_style, mix
 from .columns import SCROLL, TEXT
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from gryth import ToolLink
+    from gryth_pyrolyze.appearance import Theme
+    from pyrolyze.desktop import PanelItem as Item
+    from PySide6.QtCore import QPersistentModelIndex
+    from PySide6.QtGui import QKeyEvent, QWheelEvent
+    from PySide6.QtWidgets import QWidget
+
+    from ._types import Box
+    from ._ui_types import Surface
+    from .process_list import ProcessRows
+
 BAR_WIDTH = 10
 
 
-def scrollbar_style(theme):
+def scrollbar_style(theme: Theme) -> str:
     # Match Gyldan Admin's scrollbars with the current Gryth palette.
     return (
         f"QScrollBar:vertical {{background:transparent;width:{BAR_WIDTH}px;margin:0;border:none;}}"
@@ -22,16 +46,21 @@ def scrollbar_style(theme):
 
 
 class Rows(QAbstractTableModel):
-    snapshot = None
+    snapshot: ProcessRows | None = None
+    inks: tuple[QColor, ...] = ()
 
-    def rowCount(self, parent=None):
+    def rowCount(
+        self, parent: QModelIndex | QPersistentModelIndex | None = None
+    ) -> int:
         return (
             0
             if (parent is not None and parent.isValid()) or self.snapshot is None
             else len(self.snapshot.rows)
         )
 
-    def columnCount(self, parent=None):
+    def columnCount(
+        self, parent: QModelIndex | QPersistentModelIndex | None = None
+    ) -> int:
         return (
             0
             if (parent is not None and parent.isValid())
@@ -40,24 +69,28 @@ class Rows(QAbstractTableModel):
             else 4
         )
 
-    def data(self, index, role=Qt.DisplayRole):
-        if not index.isValid():
+    def data(
+        self,
+        index: QModelIndex | QPersistentModelIndex,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> object:
+        if not index.isValid() or self.snapshot is None:
             return None
-        if role == Qt.DisplayRole:
+        if role == Qt.ItemDataRole.DisplayRole:
             return self.snapshot.text(index.row(), index.column())
-        if role == Qt.ForegroundRole:
+        if role == Qt.ItemDataRole.ForegroundRole:
             return self.inks[index.column()]
-        if role == Qt.ToolTipRole:
+        if role == Qt.ItemDataRole.ToolTipRole:
             return self.snapshot.text(index.row(), index.column())
-        if role == Qt.TextAlignmentRole:
-            return Qt.AlignVCenter | (
-                Qt.AlignLeft
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            return Qt.AlignmentFlag.AlignVCenter | (
+                Qt.AlignmentFlag.AlignLeft
                 if self.snapshot.fields[index.column()] in TEXT
-                else Qt.AlignRight
+                else Qt.AlignmentFlag.AlignRight
             )
         return None
 
-    def update_rows(self, snapshot):
+    def update_rows(self, snapshot: ProcessRows | None) -> None:
         if (len(snapshot.fields) if snapshot else 4) != self.columnCount():
             self.beginResetModel()
             self.snapshot = snapshot
@@ -83,33 +116,39 @@ class Rows(QAbstractTableModel):
 
 
 class ProcessTable(QTableView):
-    def __init__(self, parent, open_link, scroll_fields):
+    def __init__(
+        self,
+        parent: QWidget,
+        open_link: Callable[[ToolLink], None],
+        scroll_fields: Callable[[int], None],
+    ) -> None:
         super().__init__(parent)
         self.open_link = open_link
         self.setAccessibleName("Processes")
-        self.setModel(Rows(self))
+        self._rows = Rows(self)
+        self.setModel(self._rows)
         self.setShowGrid(False)
         self.setAlternatingRowColors(True)
-        self.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.verticalHeader().hide()
         self.horizontalHeader().hide()
-        self.horizontalHeader().setSectionResizeMode(QHeaderView.Fixed)
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         self.horizontalHeader().setMinimumSectionSize(1)
-        self.hbar = QScrollBar(Qt.Horizontal, parent)
+        self.hbar = QScrollBar(Qt.Orientation.Horizontal, parent)
         self.hbar.setAccessibleName("Process metric columns")
         self.hbar.valueChanged.connect(scroll_fields)
-        self._style = None
-        self._pressed = None
+        self._style: tuple[object, ...] | None = None
+        self._pressed: tuple[int, ToolLink] | None = None
         self.pressed.connect(self._remember)
         self.clicked.connect(self._inspect)
 
     @staticmethod
-    def decorate(surface, item, box, size):
+    def decorate(surface: Surface, item: Item, box: Box, size: int) -> None:
         control = surface.controls[item.id]
         theme = surface.t
         if item.kind in ("button", "primary", "card"):
@@ -124,7 +163,8 @@ class ProcessTable(QTableView):
             inset = 7
             if (
                 item.row == "sort"
-                and item.id[5:] == surface.items["results"].value.fields[-1]
+                and item.id[5:]
+                == cast("ProcessRows", surface.items["results"].value).fields[-1]
             ):
                 inset += BAR_WIDTH
                 surface.scroll.verticalScrollBar().setStyleSheet(scrollbar_style(theme))
@@ -150,36 +190,45 @@ class ProcessTable(QTableView):
                 "background:transparent;padding:0 3px;}"
             )
             if item.id == "results":
-                control.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
+                assert isinstance(control, QLabel)
+                control.setAlignment(
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
+                )
             if item.row == "time":
+                assert isinstance(control, QLabel)
                 text = item.label
                 metrics = QFontMetrics(control.font())
                 if item.id == "stamp" and metrics.horizontalAdvance(text) > box[2] - 6:
                     text = text.split()[-1]
                 control.setToolTip(item.label)
                 control.setText(
-                    metrics.elidedText(text, Qt.ElideRight, max(1, box[2] - 6))
+                    metrics.elidedText(
+                        text, Qt.TextElideMode.ElideRight, max(1, box[2] - 6)
+                    )
                 )
 
     @property
-    def data(self):
-        return self.model().snapshot
+    def data(self) -> ProcessRows | None:
+        return self._rows.snapshot
 
-    def _remember(self, index):
+    def _remember(self, index: QModelIndex) -> None:
+        if self.data is None:
+            return
         self._pressed = (index.row(), self.data.link(index.row()))
 
-    def _inspect(self, index):
+    def _inspect(self, index: QModelIndex) -> None:
         # A live sort can move rows between press and release.
         if self._pressed and index.row() == self._pressed[0]:
             self.open_link(self._pressed[1])
         self._pressed = None
 
-    def open_row(self, index):
-        self.open_link(self.data.link(index))
+    def open_row(self, index: int) -> None:
+        if self.data is not None:
+            self.open_link(self.data.link(index))
 
-    def wheelEvent(self, event):
+    def wheelEvent(self, event: QWheelEvent) -> None:
         delta = event.angleDelta()
-        if delta.x() or event.modifiers() & Qt.ShiftModifier:
+        if delta.x() or event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
             motion = delta.x() or delta.y()
             if motion:
                 self.hbar.setValue(self.hbar.value() + (1 if motion < 0 else -1))
@@ -187,9 +236,9 @@ class ProcessTable(QTableView):
                 return
         super().wheelEvent(event)
 
-    def keyPressEvent(self, event):
+    def keyPressEvent(self, event: QKeyEvent) -> None:
         if (
-            event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space)
+            event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
             and self.currentIndex().isValid()
         ):
             if not event.isAutoRepeat():
@@ -197,13 +246,21 @@ class ProcessTable(QTableView):
             return
         super().keyPressEvent(event)
 
-    def clear_rows(self):
+    def clear_rows(self) -> None:
         self.hide()
         self.hbar.hide()
         self._pressed = None
-        self.model().update_rows(None)
+        self._rows.update_rows(None)
 
-    def display(self, data, columns, top, height, font, theme):
+    def display(
+        self,
+        data: ProcessRows,
+        columns: Sequence[Box],
+        top: int,
+        height: int,
+        font: int,
+        theme: Theme,
+    ) -> None:
         bar = self.verticalScrollBar()
         previous = self.data
         reset = previous is None or previous.order != data.order
@@ -230,10 +287,10 @@ class ProcessTable(QTableView):
             or reset
             or previous.fields != data.fields
         ):
-            self.model().update_rows(data)
+            self._rows.update_rows(data)
         if self._style != style:
             self._style = style
-            self.model().inks = tuple(
+            self._rows.inks = tuple(
                 QColor(
                     theme.muted
                     if field == "pid"

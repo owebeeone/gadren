@@ -1,9 +1,12 @@
 """Replay 12 logical CPUs at fixed sample times through an offscreen Qt desktop."""
 
+from __future__ import annotations
+
 import os
 import tempfile
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 from PySide6.QtCore import QEvent, QObject
@@ -15,17 +18,20 @@ from gadren.model import Row, Snapshot
 from gadren.store import Machine, View
 from gadren.timeline import Timeline
 
+if TYPE_CHECKING:
+    from threading import Event
+
 
 class PaintCounter(QObject):
     count = 0
 
-    def eventFilter(self, obj, event):
-        if event.type() == QEvent.Paint:
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Paint:
             self.count += 1
         return False
 
 
-def replay(root):
+def replay(root: Path) -> None:
     """Time UI delivery and painting without real machines or database writes."""
     rows = {i: Row(i, i + 1, f"Task {i}", i % 10, i * 1000) for i in range(1, 931)}
     trend = []
@@ -56,11 +62,11 @@ def replay(root):
                 trend=tuple(trend[-60:]),
             )
         )
-    with mounted(root, "fixture", "qt6") as (desk, native, source):
+    with mounted(root, "fixture") as (desk, native, source):
         desk.open(ToolLink(CORES))
         desk.host.module.run(native, desk.host, 0.25)
 
-        def pump():
+        def pump() -> None:
             for _ in range(3):
                 desk.host.tick()
                 QApplication.processEvents()
@@ -119,7 +125,7 @@ def replay(root):
         )
 
 
-def load(timeline, host, stop):
+def load(timeline: Timeline, host: str, stop: Event) -> None:
     timeline.ready = True
 
 

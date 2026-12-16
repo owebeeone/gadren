@@ -1,52 +1,68 @@
 """Exercise native scrolling with synthetic identities and a real Gyldan watch."""
 
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import pytest
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any, Protocol
+
+    from gryth_pyrolyze.appearance import Appearance, Theme
+    from pyrolyze.desktop import PanelItem as Item
+
+    from gadren._types import Box
+    from gadren.model import Snapshot
+    from gadren.surface import TaskMount
+
+    class PanelSurface(Protocol):
+        """Native pages expose a provider table and heterogeneous controls."""
+
+        t: Theme
+        a: Appearance
+
+        def width(self) -> int: ...
+
+        mount: TaskMount
+        table: Any
+        controls: dict[str, Any]
+        items: dict[str, Item]
+        _columns: list[Box]
+
+        def invoke(self, key: str, *args: object) -> None: ...
 
 
-@pytest.mark.parametrize("backend", ["qt6", "tk"])
-def test_continuous_scroll(tmp_path, backend):
-    if (
-        backend == "tk"
-        and sys.platform.startswith("linux")
-        and not os.environ.get("DISPLAY")
-    ):
-        pytest.skip("Tk requires a display")
+def test_continuous_scroll(tmp_path: Path) -> None:
     subprocess.run(
-        [sys.executable, __file__, backend, str(tmp_path)],
+        [sys.executable, __file__, str(tmp_path)],
         check=True,
         timeout=30,
         env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
     )
 
 
-def exercise(backend, root):
+def exercise(root: Path) -> None:
+    from gadren.chart import Series
     from gadren.desktop import mounted
     from gadren.model import Row, Snapshot, SystemIO, difference
     from gadren.store import Machine, Recorder
 
-    if backend == "tk":
-        import tkinter as tk
+    def plotted(panel: PanelSurface, key: str) -> Series:
+        value = panel.items[key].value
+        assert isinstance(value, Series)
+        return value
 
-        load = tk.Tk.loadtk
+    from PySide6.QtCore import QPoint, Qt, QTimer
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QMenu
 
-        def invisible(self, *args, **kwargs):
-            load(self, *args, **kwargs)
-            self.attributes("-alpha", 0.0)
-
-        tk.Tk.loadtk = invisible
-    else:
-        from PySide6.QtCore import QPoint, Qt, QTimer
-        from PySide6.QtGui import QWheelEvent
-        from PySide6.QtTest import QTest
-        from PySide6.QtWidgets import QApplication
-
-    def sample(seq, count):
+    def sample(seq: int, count: int) -> Snapshot:
         rows = {
             i: Row(
                 i,
@@ -77,7 +93,7 @@ def exercise(backend, root):
         first = sample(0, 945)
         writer.append(difference(None, first), "boot")
         prefs = root / "test-appearance.json"
-        with mounted(root, writer.name, backend, preferences=prefs) as (
+        with mounted(root, writer.name, preferences=prefs) as (
             desk,
             native,
             _,
@@ -86,19 +102,14 @@ def exercise(backend, root):
             page = next(v for v in desk.host.views.values() if v.kind == "page")
             table = page.table
 
-            def pump():
+            def pump() -> None:
                 desk.host.tick()
-                if backend == "tk":
-                    native.host.root.update()
-                else:
-                    QApplication.processEvents()
+                QApplication.processEvents()
 
-            def position():
-                if backend == "tk":
-                    return table.canvas.canvasy(0)
+            def position() -> float:
                 return table.verticalScrollBar().value()
 
-            def wait_for(condition):
+            def wait_for(condition: Callable[[], object]) -> None:
                 deadline = time.monotonic() + 4
                 while time.monotonic() < deadline:
                     pump()
@@ -107,71 +118,48 @@ def exercise(backend, root):
                     time.sleep(0.02)
                 raise AssertionError("provider did not deliver the expected update")
 
-            def launch(label):
-                if backend == "tk":
-                    next(i for i in desk.host.menu() if i.label == label).action()
-                else:
-
-                    def choose():
-                        popup = QApplication.activePopupWidget()
-                        action = next(
-                            (a for a in popup.actions() if a.text() == label), None
+            def launch(label: str) -> None:
+                def choose() -> None:
+                    popup = QApplication.activePopupWidget()
+                    assert isinstance(popup, QMenu)
+                    action = next(
+                        (a for a in popup.actions() if a.text() == label), None
+                    )
+                    if action:
+                        QTest.mouseClick(
+                            popup,
+                            Qt.MouseButton.LeftButton,
+                            Qt.KeyboardModifier.NoModifier,
+                            popup.actionGeometry(action).center(),
                         )
-                        if action:
-                            QTest.mouseClick(
-                                popup,
-                                Qt.LeftButton,
-                                Qt.NoModifier,
-                                popup.actionGeometry(action).center(),
-                            )
-                        else:
-                            popup.close()
+                    else:
+                        popup.close()
 
-                    QTimer.singleShot(75, choose)
-                    desk.host.popup()
+                QTimer.singleShot(75, choose)
+                desk.host.popup()
 
-            if backend == "qt6":
-                table.window().show()
-                pump()
+            table.window().show()
+            pump()
 
-            def pages():
+            def pages() -> list[PanelSurface]:
                 return [
                     v
                     for v in desk.host.views.values()
                     if v.kind == "page" and "sort-name" in v.items
                 ]
 
-            def check_bar(page):
+            def check_bar(page: PanelSurface) -> None:
                 table = page.table
-                if backend == "qt6":
-                    bar = table.verticalScrollBar()
-                    style = bar.styleSheet()
-                    assert bar.width() == 10 and "border-radius:4px" in style
-                    assert page.t.border in style and page.t.faint in style
-                    assert (
-                        table.model().index(0, 0).data(Qt.TextAlignmentRole)
-                        & Qt.AlignRight
-                    )
-                else:
-                    assert table.bar.winfo_width() == 10
-                    assert page.t.border[1:] in str(table.bar.cget("style"))
-                    assert table.bar.identify(5, 6).endswith("thumb")
-                    pid = next(
-                        c
-                        for c in table.canvas.find_withtag("cells")
-                        if table.canvas.type(c) == "text"
-                    )
-                    assert table.canvas.itemcget(pid, "anchor") == "e"
+                bar = table.verticalScrollBar()
+                style = bar.styleSheet()
+                assert bar.width() == 10 and "border-radius:4px" in style
+                assert page.t.border in style and page.t.faint in style
+                assert (
+                    table.model().index(0, 0).data(Qt.ItemDataRole.TextAlignmentRole)
+                    & Qt.AlignmentFlag.AlignRight
+                )
 
             check_bar(page)
-            if backend == "tk":
-                bar = page.table.bar
-                bar.event_generate("<ButtonPress-1>", x=5, y=6)
-                bar.event_generate("<B1-Motion>", x=5, y=60)
-                bar.event_generate("<ButtonRelease-1>", x=5, y=60)
-                wait_for(lambda: position() > 0)
-                table.canvas.yview_moveto(0)
-                pump()
             launch("Process List")
             assert len(desk.workbench.presentation.regions) == 2
             wait_for(
@@ -192,20 +180,13 @@ def exercise(backend, root):
 
             assert json.loads(prefs.read_text())["theme"] == "dark"
 
-            def table_size():
+            def table_size() -> tuple[int, int]:
                 visible = next(
                     v
                     for v in pages()
-                    if v.table.data is not None
-                    and (
-                        v.table.isVisible()
-                        if backend == "qt6"
-                        else v.table.canvas.winfo_ismapped()
-                    )
+                    if v.table.data is not None and (v.table.isVisible())
                 )
-                if backend == "qt6":
-                    return visible.table.font().pixelSize(), visible.table.rowHeight(0)
-                return -visible.table.font.cget("size"), visible.table.step
+                return visible.table.font().pixelSize(), visible.table.rowHeight(0)
 
             initial = table_size()
             change = settings.mount.tab.read(desk.keys.SET_APPEARANCE)
@@ -223,28 +204,25 @@ def exercise(backend, root):
                 lambda: len(pages()) == 2 and all(v.table is not None for v in pages())
             )
             page, peer = sorted(pages(), key=lambda v: v.mount.tab.id)
-            if backend == "qt6":
-                page.table.window().resize(910, 660)
-                wait_for(lambda: all(410 < v.width() < 460 for v in pages()))
-                pump()
-                for v in pages():
-                    t = v.table
-                    assert t.isVisible()
-                    assert (
-                        t.columnViewportPosition(t.model().columnCount() - 1)
-                        + t.columnWidth(t.model().columnCount() - 1)
-                        == t.viewport().width()
-                    )
-                    assert t.model().index(0, 0).data() == "1000"
-                    assert t.model().index(0, 1).data() == "Second1000"
-                    assert t.model().index(0, 2).data() == "100.0"
-                    assert t.model().index(0, 3).data() == "1.0"
+            page.table.window().resize(910, 660)
+            wait_for(lambda: all(410 < v.width() < 460 for v in pages()))
+            pump()
+            for v in pages():
+                t = v.table
+                assert t.isVisible()
                 assert (
-                    page.table.mapToGlobal(QPoint(page.table.width(), 0)).x()
-                    < peer.table.mapToGlobal(QPoint(0, 0)).x()
+                    t.columnViewportPosition(t.model().columnCount() - 1)
+                    + t.columnWidth(t.model().columnCount() - 1)
+                    == t.viewport().width()
                 )
-            else:
-                assert all(v.table.canvas.winfo_ismapped() for v in pages())
+                assert t.model().index(0, 0).data() == "1000"
+                assert t.model().index(0, 1).data() == "Second1000"
+                assert t.model().index(0, 2).data() == "100.0"
+                assert t.model().index(0, 3).data() == "1.0"
+            assert (
+                page.table.mapToGlobal(QPoint(page.table.width(), 0)).x()
+                < peer.table.mapToGlobal(QPoint(0, 0)).x()
+            )
             for v in pages():
                 assert [k for k in v.items if k.startswith("sort-")][:4] == [
                     "sort-pid",
@@ -263,65 +241,47 @@ def exercise(backend, root):
                 ("cpu", 1000),
             ):
                 page.invoke("sort-" + key)
-                wait_for(lambda key=key: page.table.data.order[1] == key)
+                wait_for(lambda: page.table.data.order[1] == key)  # noqa: B023 - synchronous wait
                 assert page.table.data.rows[0].pid == pid
                 assert peer.table.data.order[1] == "cpu"
             table = page.table
             assert len(table.data.rows) == 945 and len(page.controls) < 30
-            if backend == "tk":
-                canvas = table.canvas
-                assert canvas.winfo_height() > 60
-                canvas.event_generate("<MouseWheel>", delta=-120)
-            else:
-                bar = table.verticalScrollBar()
-                table.window().show()
-                pump()
-                assert (
-                    table.model().rowCount() == 945
-                    and bar.isVisible()
-                    and bar.maximum() > 0
-                )
-                point = QPoint(25, 25)
-                wheel = QWheelEvent(
-                    point,
-                    table.viewport().mapToGlobal(point),
-                    QPoint(),
-                    QPoint(0, -120),
-                    Qt.NoButton,
-                    Qt.NoModifier,
-                    Qt.ScrollUpdate,
-                    False,
-                )
-                QApplication.sendEvent(table.viewport(), wheel)
+            bar = table.verticalScrollBar()
+            table.window().show()
+            pump()
+            assert (
+                table.model().rowCount() == 945
+                and bar.isVisible()
+                and bar.maximum() > 0
+            )
+            point = QPoint(25, 25)
+            wheel = QWheelEvent(
+                point,
+                table.viewport().mapToGlobal(point),
+                QPoint(),
+                QPoint(0, -120),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.ScrollUpdate,
+                False,
+            )
+            QApplication.sendEvent(table.viewport(), wheel)
             wait_for(lambda: position() > 0)
-            if backend == "tk":
-                canvas.yview_moveto(0.42)
-            else:
-                bar.setValue(bar.maximum() // 2)
+            bar.setValue(bar.maximum() // 2)
             pump()
             offset = position()
             second = sample(1, 951)
             writer.append(difference(first, second), "boot")
             wait_for(lambda: table.data.view.sample.seq == 1)
             assert len(table.data.rows) == 951 and position() == offset
-            if backend == "tk":
-                canvas.yview_moveto(1)
-                wait_for(lambda: canvas.yview()[1] > 0.999)
-                assert (
-                    position() <= 950 * table.step < position() + canvas.winfo_height()
-                )
-            else:
-                bar.setValue(bar.maximum())
-                pump()
-                assert table.rowAt(table.viewport().height() - 1) == 950
+            bar.setValue(bar.maximum())
+            pump()
+            assert table.rowAt(table.viewport().height() - 1) == 950
             page.invoke("filter", "First")
             wait_for(lambda: len(table.data.rows) == 475)
             assert position() == 0
             assert len(peer.table.data.rows) == 951 and peer.table.data.order[0] == ""
-            if backend == "qt6":
-                assert peer.table.verticalScrollBar().value() == 0
-            else:
-                assert peer.table.canvas.canvasy(0) == 0
+            assert peer.table.verticalScrollBar().value() == 0
             desk.close(peer.mount.tab.id)
             wait_for(
                 lambda: (
@@ -335,11 +295,8 @@ def exercise(backend, root):
             wide = [box[2] for box in page._columns]
             assert wide[0] == narrow[0] and wide[2] == narrow[2] and wide[1] > wide[0]
 
-            def scroll_to(fraction):
-                if backend == "qt6":
-                    table.hbar.setValue(round(fraction * table.hbar.maximum()))
-                else:
-                    table._horizontal("moveto", str(fraction))
+            def scroll_to(fraction: float) -> None:
+                table.hbar.setValue(round(fraction * table.hbar.maximum()))
                 pump()
 
             scroll_to(1)
@@ -350,48 +307,37 @@ def exercise(backend, root):
             wait_for(lambda: table.data.order[1] == "gpu_time_ns")
             scroll_to(0)
             assert table.data.fields[2] == "cpu"
-            if backend == "qt6":
-                bar = table.verticalScrollBar()
-            else:
-                canvas = table.canvas
+            bar = table.verticalScrollBar()
             page.invoke("sort-pid")
             page.invoke("sort-pid")
             wait_for(lambda: table.data.rows[0].pid == 1949)
-            if backend == "tk":
-                canvas.winfo_toplevel().geometry("780x530")
-            else:
-                table.window().resize(780, 530)
+            table.window().resize(780, 530)
             wait_for(lambda: page.width() < 820)
             pump()
-            if backend == "tk":
-                canvas.yview_moveto(1)
-                wait_for(lambda: canvas.yview()[1] > 0.999)
-                assert len(canvas.find_withtag("cells")) < 200
-                y = round(474.5 * table.step - position())
-                assert 0 <= y < canvas.winfo_height()
-                canvas.event_generate("<ButtonPress-1>", x=20, y=y)
-            else:
-                bar.setSliderPosition(bar.maximum())
-                pump()
-                last = table.model().index(474, 0)
-                box = table.visualRect(last)
-                assert box.intersects(table.viewport().rect())
-                assert table.indexAt(box.center()) == last
-                QTest.mousePress(
-                    table.viewport(), Qt.LeftButton, Qt.NoModifier, box.center()
-                )
+            bar.setSliderPosition(bar.maximum())
+            pump()
+            last = table.model().index(474, 0)
+            box = table.visualRect(last)
+            assert box.intersects(table.viewport().rect())
+            assert table.indexAt(box.center()) == last
+            QTest.mousePress(
+                table.viewport(),
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+                box.center(),
+            )
             # Reuse the PID during a click. The replacement must not be selected.
             third = sample(2, 951)
             third.rows[1001] = Row(1001, 90000, "First replacement")
             writer.append(difference(second, third), "boot")
             wait_for(lambda: table.data.view.sample.seq == 2)
             assert table.data.rows[-1].birth == 90000
-            if backend == "tk":
-                canvas.event_generate("<ButtonRelease-1>", x=20, y=y)
-            else:
-                QTest.mouseRelease(
-                    table.viewport(), Qt.LeftButton, Qt.NoModifier, box.center()
-                )
+            QTest.mouseRelease(
+                table.viewport(),
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+                box.center(),
+            )
             wait_for(lambda: len(desk.sessions) == 2)
             tab = list(desk.sessions.values())[-1]
             assert tab.params["pid"] == 1001 and tab.params["birth"] == 11001
@@ -400,26 +346,22 @@ def exercise(backend, root):
             page = pages()[0]
             slider = page.controls["timeline"]
 
-            def move(back):
-                if backend == "tk":
-                    slider.set(-back)
-                    slider.event_generate("<ButtonRelease-1>")
-                else:
-                    QTest.keyClick(slider, Qt.Key_Left if back else Qt.Key_End)
+            def move(back: int) -> None:
+                QTest.keyClick(slider, Qt.Key.Key_Left if back else Qt.Key.Key_End)
 
             wait_for(lambda: page.items["timeline"].value == (2, 0))
             assert page.items["step-back"].label == "‹"
             assert page.items["step-forward"].label == "›"
             assert not page.items["step-forward"].enabled
             assert (
-                len(page.items["cpu-chart"].value.values)
-                == len(page.items["mem-chart"].value.values)
+                len(plotted(page, "cpu-chart").values)
+                == len(plotted(page, "mem-chart").values)
                 == 3
             )
-            assert page.items["mem-chart"].value.values[-1] == 55
+            assert plotted(page, "mem-chart").values[-1] == 55
             page.invoke("step-back")
             wait_for(lambda: page.table.data.view.sample.seq == 1)
-            assert len(page.items["cpu-chart"].value.values) == 2
+            assert len(plotted(page, "cpu-chart").values) == 2
             page.invoke("step-forward")
             wait_for(lambda: page.table.data.view.sample.seq == 2)
             move(1)
@@ -431,10 +373,7 @@ def exercise(backend, root):
             wait_for(lambda: page.table.data.view.sample.seq == 2)
             assert not page.table.data.view.offset
             cpu = page.controls["cpu-chart"]
-            if backend == "tk":
-                cpu.event_generate("<ButtonRelease-1>", x=12, y=10)
-            else:
-                QTest.mouseClick(cpu, Qt.LeftButton)
+            QTest.mouseClick(cpu, Qt.MouseButton.LeftButton)
             wait_for(
                 lambda: any(
                     "detail-plot" in v.controls for v in desk.host.views.values()
@@ -446,10 +385,11 @@ def exercise(backend, root):
                 v for v in desk.host.views.values() if "detail-plot" in v.controls
             )
             assert detail.items["menu"].label.startswith("1 minute")
-            options = []
+            options: list[str] = []
 
-            def pick(items):
+            def pick(items: list[Item]) -> None:
                 options.extend(i.label for i in items)
+                assert items[1].action is not None
                 items[1].action()
 
             detail.menu = pick
@@ -459,19 +399,11 @@ def exercise(backend, root):
             wait_for(lambda: len(detail.items["detail-plot"].value.times) == 3)
             draw = detail.controls["detail-plot"]
             tabs = len(desk.sessions)
-            if backend == "tk":
-                x = round(draw.plot_area.left)
-                draw.event_generate("<Motion>", x=x, y=50)
-                pump()
-                assert "13%" in draw.hover_tip.cget("text")
-                draw.event_generate("<ButtonPress-1>", x=x, y=50)
-                draw.event_generate("<ButtonRelease-1>", x=x, y=50)
-            else:
-                point = QPoint(round(draw.hover_filter.area.left), 50)
-                QTest.mouseMove(draw, point)
-                pump()
-                assert "13%" in draw.hover_filter.tip.text()
-                QTest.mouseClick(draw, Qt.LeftButton, pos=point)
+            point = QPoint(round(draw.hover_filter.area.left), 50)
+            QTest.mouseMove(draw, point)
+            pump()
+            assert "13%" in draw.hover_filter.tip.text()
+            QTest.mouseClick(draw, Qt.MouseButton.LeftButton, pos=point)
             wait_for(lambda: page.table.data.view.sample.seq == 0)
             assert len(desk.sessions) == tabs and page.items["timeline"].value == (2, 2)
             assert not desk.errors
@@ -497,16 +429,12 @@ def exercise(backend, root):
             pump()
             assert cores.mount.rows is frame
             grid = cores.controls["detail-plot"]
-            area = grid.plot_area if backend == "tk" else grid.hover_filter.area
+            area = grid.hover_filter.area
             assert len(area.tiles) == 12
             tile = area.tiles[1]
             x, y = round(tile.right), round((tile.top + tile.bottom) / 2)
             assert area.hover(x, y).startswith("CPU 1  ·  3%")
-            if backend == "tk":
-                grid.event_generate("<ButtonPress-1>", x=x, y=y)
-                grid.event_generate("<ButtonRelease-1>", x=x, y=y)
-            else:
-                QTest.mouseClick(grid, Qt.LeftButton, pos=QPoint(x, y))
+            QTest.mouseClick(grid, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
             wait_for(lambda: page.table.data.view.sample.seq == 2)
             assert len(desk.sessions) == 2 and not desk.errors
 
@@ -522,7 +450,7 @@ def exercise(backend, root):
             inspector = list(desk.sessions.values())[-1]
             assert inspector.params["origin"] == origin.mount.tab.id
 
-            def click_usage(key, seq):
+            def click_usage(key: str, seq: int) -> None:
                 desk.workbench.select(inspector.id)
                 wait_for(
                     lambda: any(key in v.controls for v in desk.host.views.values())
@@ -530,16 +458,12 @@ def exercise(backend, root):
                 panel = next(v for v in desk.host.views.values() if key in v.controls)
                 wait_for(lambda: len(panel.items[key].value.times) == 3)
                 widget = panel.controls[key]
-                area = widget.plot_area if backend == "tk" else widget.hover_filter.area
+                area = widget.hover_filter.area
                 times = area.series.times
                 fraction = (times[seq] - times[0]) / (times[-1] - times[0])
                 x = round(area.left + (area.right - area.left) * fraction)
                 y = round((area.top + area.bottom) / 2)
-                if backend == "tk":
-                    widget.event_generate("<ButtonPress-1>", x=x, y=y)
-                    widget.event_generate("<ButtonRelease-1>", x=x, y=y)
-                else:
-                    QTest.mouseClick(widget, Qt.LeftButton, pos=QPoint(x, y))
+                QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
                 wait_for(lambda: origin.table.data.view.sample.seq == seq)
                 assert origin.items["timeline"].value == (2, 2 - seq)
                 assert page.table.data.view.sample.seq == 2
@@ -558,62 +482,54 @@ def exercise(backend, root):
             )
             info.invoke("open-metrics")
 
-            def graph_pages():
+            def graph_pages() -> list[PanelSurface]:
                 return [v for v in desk.host.views.values() if "metrics" in v.controls]
 
             wait_for(
                 lambda: (
                     graph_pages()
-                    and len(graph_pages()[0].items["detail-plot"].value.times) == 3
+                    and len(plotted(graph_pages()[0], "detail-plot").times) == 3
                 )
             )
             chart = graph_pages()[0]
 
-            def select_metric(panel, key):
-                selected, options = panel.items["metrics"].value
+            def metric_choice(
+                panel: PanelSurface,
+            ) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+                value = panel.items["metrics"].value
+                assert isinstance(value, tuple) and len(value) == 2
+                return value
+
+            def select_metric(panel: PanelSurface, key: str) -> None:
+                selected, options = metric_choice(panel)
                 i = [field for field, _ in options].index(key)
-                if backend == "qt6":
 
-                    def pick_metric():
-                        popup = QApplication.activePopupWidget()
-                        action = popup.actions()[i]
-                        assert action.isCheckable() and action.isChecked() == (
-                            key in selected
-                        )
-                        QTest.mouseClick(
-                            popup,
-                            Qt.LeftButton,
-                            Qt.NoModifier,
-                            popup.actionGeometry(action).center(),
-                        )
-                        popup.close()
-
-                    QTimer.singleShot(60, pick_metric)
-                    panel.invoke("metrics")
-                else:
-                    # macOS enters a native modal menu that blocks Tk timer callbacks.
-                    from unittest.mock import patch
-
-                    def pick_metric(popup, x, y):
-                        assert popup.type(i) == "checkbutton"
-                        popup.invoke(i)
-                        popup.destroy()
-
-                    with patch.object(tk.Menu, "tk_popup", pick_metric):
-                        panel.invoke("metrics")
-                wait_for(
-                    lambda: (
-                        (key in panel.items["metrics"].value[0]) != (key in selected)
+                def pick_metric() -> None:
+                    popup = QApplication.activePopupWidget()
+                    assert isinstance(popup, QMenu)
+                    action = popup.actions()[i]
+                    assert action.isCheckable() and action.isChecked() == (
+                        key in selected
                     )
-                )
+                    QTest.mouseClick(
+                        popup,
+                        Qt.MouseButton.LeftButton,
+                        Qt.KeyboardModifier.NoModifier,
+                        popup.actionGeometry(action).center(),
+                    )
+                    popup.close()
+
+                QTimer.singleShot(60, pick_metric)
+                panel.invoke("metrics")
+                wait_for(lambda: (key in metric_choice(panel)[0]) != (key in selected))
 
             for key in ("disk_read_bytes", "disk_written_bytes"):
                 select_metric(chart, key)
-            lines = dict(chart.items["detail-plot"].value.lines)
+            lines = dict(plotted(chart, "detail-plot").lines)
             assert lines["disk_read_bytes"].values == (None, 1024, 1024)
             assert lines["disk_written_bytes"].values == (None, 2048, 2048)
             widget = chart.controls["detail-plot"]
-            area = widget.plot_area if backend == "tk" else widget.hover_filter.area
+            area = widget.hover_filter.area
             assert len(area.areas) == 3
             hit = area.areas[0][0]
             assert area.target(hit.left, hit.top) == lines["cpu"].targets[0]
@@ -629,18 +545,18 @@ def exercise(backend, root):
                 )
             )
             system = next(v for v in graph_pages() if "menu" in v.controls)
-            assert len(system.items["detail-plot"].value.lines) == 2
+            assert len(plotted(system, "detail-plot").lines) == 2
             assert not any(key.startswith("line-") for key in system.controls)
             select_metric(system, "rss")
-            wait_for(lambda: len(system.items["detail-plot"].value.lines) == 1)
+            wait_for(lambda: len(plotted(system, "detail-plot").lines) == 1)
             select_metric(system, "network_bytes_sent")
             select_metric(system, "disk_read_bytes")
-            wait_for(lambda: not system.items["detail-plot"].value.progress)
-            machine = dict(system.items["detail-plot"].value.lines)
+            wait_for(lambda: not plotted(system, "detail-plot").progress)
+            machine = dict(plotted(system, "detail-plot").lines)
             assert machine["disk_read_bytes"].values == (None, 5000, 5000)
             assert machine["network_bytes_sent"].values == (None, 100, 100)
             assert not desk.errors
 
 
 if __name__ == "__main__":
-    exercise(sys.argv[1], Path(sys.argv[2]))
+    exercise(Path(sys.argv[1]))

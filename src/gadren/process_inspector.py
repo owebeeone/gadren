@@ -1,7 +1,10 @@
 """Process inspector and process-specific graph controls."""
 
+from __future__ import annotations
+
 import os
 import sys
+from typing import TYPE_CHECKING
 
 from gryth import ToolLink
 from pyrolyze.desktop import PanelItem as Item
@@ -9,11 +12,14 @@ from pyrolyze.desktop import PanelItem as Item
 from .graph_controls import _metric_items, _open_sample
 from .panel_state import GRAPH, LIST, _amount, _count, _header, _state, inspect_link
 
+if TYPE_CHECKING:
+    from gryth_pyrolyze.binding import Binding
 
-def inspector_form(tab):
+
+def inspector_form(tab: Binding) -> list[Item]:
     s = _state(tab)
     v, items = _header(s)
-    if not v:
+    if not v or v.sample is None:
         return items
     pid = tab.params.get("pid")
     if pid is None:
@@ -56,6 +62,7 @@ def inspector_form(tab):
             )
         ]
     title = r.name or f"PID {pid}"
+    assert s.trend is not None
     if tab.tool_id == GRAPH:
         title += " · Graph"
     if title != tab.title:
@@ -70,17 +77,17 @@ def inspector_form(tab):
             )
         )
     if tab.tool_id == GRAPH:
-        lines = s.trend.series(v, r, ended, expanded=True)
+        series = s.trend.series(v, r, ended, expanded=True)
         return _metric_items(
             tab,
             s,
             items,
-            lines,
+            series,
             f"{r.name}   ·   PID {pid}",
             "Some process history is unavailable." if s.trend.failed else "",
         )
 
-    def open_metrics():
+    def open_metrics() -> None:
         params = dict(
             inspect_link(r, v, s.source.name, tab.params.get("origin")).params
         )

@@ -1,27 +1,36 @@
 """One live Gyldan query shared by the active tool bindings."""
 
+from __future__ import annotations
+
 import asyncio
 import threading
 import time
 from contextlib import aclosing
+from typing import TYPE_CHECKING
 
 from .store import Reader, View
 from .timeline import Timeline
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from ._types import LiveUpdate
+
 
 class Live:
-    def __init__(self, root, name):
+    def __init__(self, root: Path, name: str) -> None:
         self.root = root
         self.name = name
         self.lock = threading.Lock()
-        self.callbacks = set()
-        self.latest = None
+        self.callbacks: set[Callable[[LiveUpdate], None]] = set()
+        self.latest: LiveUpdate | None = None
         self.timeline = Timeline(root, self._refresh)
-        self.thread = None
-        self.loop = None
-        self.task = None
+        self.thread: threading.Thread | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.task: asyncio.Task[None] | None = None
 
-    def subscribe(self, callback):
+    def subscribe(self, callback: Callable[[LiveUpdate], None]) -> None:
         with self.lock:
             self.callbacks.add(callback)
             if len(self.callbacks) == 1:
@@ -30,7 +39,7 @@ class Live:
             if self.latest is not None:
                 callback(self.latest)
 
-    def unsubscribe(self, callback):
+    def unsubscribe(self, callback: Callable[[LiveUpdate], None]) -> None:
         with self.lock:
             self.callbacks.discard(callback)
             if self.callbacks:
@@ -44,19 +53,19 @@ class Live:
             self.latest = None
             self.timeline.close()
 
-    def _refresh(self):
+    def _refresh(self) -> None:
         with self.lock:
             if self.latest is not None:
                 for callback in self.callbacks:
                     callback(self.latest)
 
-    def _worker(self):
+    def _worker(self) -> None:
         try:
             asyncio.run(self._run())
         except asyncio.CancelledError:
             pass
 
-    def _post(self, view):
+    def _post(self, view: LiveUpdate) -> None:
         with self.lock:
             if self.callbacks and isinstance(view, View) and view.sample:
                 self.timeline.observe(view)
@@ -64,7 +73,7 @@ class Live:
             for callback in self.callbacks:
                 callback(view)
 
-    async def _run(self):
+    async def _run(self) -> None:
         with self.lock:
             if not self.callbacks:
                 return

@@ -1,13 +1,23 @@
 """Per-process traffic reported by one macOS nettop summary stream."""
 
+from __future__ import annotations
+
 import os
 import select
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
 import msgspec
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from ._types import NetworkSample
+    from .model import Row
 
 _COLUMNS = (b"packets_in", b"bytes_in", b"packets_out", b"bytes_out")
 _FIELDS = (
@@ -19,7 +29,7 @@ _FIELDS = (
 _EMPTY = (None,) * len(_FIELDS)
 
 
-def _parse(frame, now):
+def _parse(frame: bytes, now: float) -> NetworkSample:
     """Map columns by header. Read only the PID suffix of each process name."""
     lines = frame.splitlines()
     if not lines:
@@ -33,8 +43,8 @@ def _parse(frame, now):
         return 0, {}
     order = [columns.index(k) - 2 for k in _COLUMNS]
     seen = set()
-    counters = {}
-    stamp = 0
+    counters: dict[int, tuple[int, ...]] = {}
+    stamp = 0.0
     for line in lines[1:]:
         try:
             prefix, *fields = line.rstrip(b",").rsplit(b",", 4)
@@ -58,7 +68,9 @@ def _parse(frame, now):
     return stamp, counters
 
 
-def merge(rows, previous, touched, network):
+def merge(
+    rows: dict[int, Row], previous: set[int], touched: set[int], network: NetworkSample
+) -> set[int]:
     """Do not apply a delayed summary to a newer owner of a reused PID."""
     stamp, traffic = network
     active = set()
@@ -66,7 +78,7 @@ def merge(rows, previous, touched, network):
         row = rows.get(pid)
         if row is None:
             continue
-        values = _EMPTY
+        values: tuple[int | None, ...] = _EMPTY
         if pid in traffic and 0 < row.birth <= stamp * 1_000_000:
             values = traffic[pid]
             active.add(pid)
@@ -94,9 +106,12 @@ wait "$worker"
 
 
 @contextmanager
-def counters(interval_ms):
+def counters(interval_ms: int) -> Iterator[Callable[[], NetworkSample]]:
     # A pipe can buffer multiple reports. A private terminal makes nettop
     # flush each row. Only process summaries are requested, never addresses.
+    if sys.platform != "darwin":
+        yield lambda: (0, {})
+        return
     interval = max(1, interval_ms // 1000)
     command = [
         "/usr/bin/nettop",
@@ -109,6 +124,7 @@ def counters(interval_ms):
         "time,packets_in,bytes_in,packets_out,bytes_out",
     ]
     try:
+        master: int | None
         master, slave = os.openpty()
     except OSError:
         yield lambda: (0, {})
@@ -129,11 +145,12 @@ def counters(interval_ms):
         if proc is None:
             yield lambda: (0, {})
             return
-        last = (0, {})
+        last: NetworkSample = (0, {})
         first = True
 
-        def read():
+        def read() -> NetworkSample:
             nonlocal last, first
+            assert master is not None
             if proc.poll() is not None:
                 return 0, {}
             # Bound both the first report wait and the drain of a busy feed.
@@ -167,6 +184,7 @@ def counters(interval_ms):
             # closes. Close it before waiting for the producer to exit.
             os.close(master)
             master = None
+            assert proc.stdin is not None
             proc.stdin.close()
             try:
                 proc.wait(timeout=1)

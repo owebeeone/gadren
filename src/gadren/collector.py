@@ -1,12 +1,14 @@
 """Built-in capture adapters. No desktop session or private key needed."""
 
+from __future__ import annotations
+
 import hashlib
 import os
 import sys
 import time
 import uuid
 from functools import lru_cache
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import msgspec
 import psutil
@@ -14,8 +16,13 @@ import psutil
 from .model import NamespaceTraffic, Row, Snapshot, SystemIO
 from .protection import protect
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator
 
-def system_io():
+    from ._types import NetworkSample, ProcessDetails
+
+
+def system_io() -> SystemIO:
     # System counters have a different scope to the optional per-process
     # counters. Preserve partial availability and detect resets ourselves.
     values = {}
@@ -45,7 +52,7 @@ def system_io():
     return SystemIO(**values)
 
 
-def boot_id():
+def boot_id() -> str:
     if sys.platform == "darwin":
         from . import _darwin
 
@@ -61,7 +68,7 @@ def boot_id():
     return str(round(psutil.boot_time()))
 
 
-def _linux_stat(pid):
+def _linux_stat(pid: int) -> list[bytes]:
     from pathlib import Path
 
     # The process name can itself contain spaces and closing parentheses.
@@ -69,7 +76,7 @@ def _linux_stat(pid):
     return data.rsplit(b")", 1)[1].split()
 
 
-def process_birth(p):
+def process_birth(p: psutil.Process) -> int:
     if sys.platform == "win32":
         from .windows import inspect_target
 
@@ -81,8 +88,10 @@ def process_birth(p):
 
 
 @lru_cache(maxsize=1024)
-def _username(uid):
+def _username(uid: int) -> str | None:
     # Resolve accounts on the source host, including when collecting over SSH.
+    if sys.platform == "win32":
+        return None
     import pwd
 
     try:
@@ -91,7 +100,7 @@ def _username(uid):
         return None
 
 
-def portable():
+def portable() -> Iterator[RawReading]:
     """psutil's platform extensions provide counters on Linux and Windows."""
     attrs = ["name", "cpu_times", "memory_info", "num_threads"]
     attrs.append("username" if sys.platform == "win32" else "uids")
@@ -146,7 +155,7 @@ def portable():
             yield (pid, 0, -1, -1, -1, b"Restricted", None)
 
 
-def sweep():
+def sweep() -> Iterable[RawReading]:
     if sys.platform == "darwin":
         from . import _darwin
 
@@ -154,7 +163,7 @@ def sweep():
     return portable()
 
 
-def read_fields(pid, birth):
+def read_fields(pid: int, birth: int) -> ProcessDetails:
     p = psutil.Process(pid)
     if process_birth(p) != birth:
         raise psutil.NoSuchProcess(pid)
@@ -194,31 +203,56 @@ class Reading(NamedTuple):
     pgid: int | None = None
 
 
+type Metadata = tuple[str, bytes, bytes | None]
+# Adapters can omit the optional counters for restricted processes.
+type BasicReading = tuple[int, int, int, int, int, bytes]
+type FullReading = tuple[
+    *BasicReading,
+    int | None,
+    int | None,
+    str | None,
+    int | None,
+    str | None,
+    int | None,
+    int | None,
+    str | None,
+    int | None,
+    int | None,
+]
+type RawReading = BasicReading | tuple[*BasicReading, int | None] | FullReading
+
+
 class Baseline(NamedTuple):
     birth: int
     used: int
-    details: tuple
+    details: Metadata
     name: str
 
 
 class Sampler:
-    def __init__(self, key=b"", *, adapter=sweep, details=read_fields):
+    def __init__(
+        self,
+        key: bytes = b"",
+        *,
+        adapter: Callable[[], Iterable[RawReading]] = sweep,
+        details: Callable[[int, int], ProcessDetails] = read_fields,
+    ) -> None:
         self.epoch = uuid.uuid4().hex
         self.boot = boot_id()
         self.key = key
         self.adapter = adapter
         self.details = details
-        self.previous = {}
-        self.inventory = None
-        self.network_pids = set()
-        self.rows = {}
-        self.touched = None
+        self.previous: dict[int, Baseline] = {}
+        self.inventory: object | None = None
+        self.network_pids: set[int] = set()
+        self.rows: dict[int, Row] = {}
+        self.touched: set[int] | None = None
         self.seq = 0
         self.last = 0
         psutil.cpu_percent()
         psutil.cpu_percent(percpu=True)
 
-    def _metadata(self, pid, birth, prior):
+    def _metadata(self, pid: int, birth: int, prior: Metadata | None) -> Metadata:
         if not self.key or not birth:
             return ("unavailable", b"", None)
         if prior and self.seq % 120 != pid % 120:
@@ -240,11 +274,12 @@ class Sampler:
         except (psutil.Error, OSError, ValueError, UnicodeError):
             return ("denied", b"", None)
 
-    def sample(self, network=None):
+    def sample(self, network: NetworkSample | None = None) -> Snapshot:
         now = time.monotonic_ns()
         wall = time.time_ns()
         native = sys.platform == "darwin" and self.adapter is sweep
         inventory = None
+        readings: Iterable[RawReading]
         if native:
             from . import _darwin
 
@@ -327,7 +362,7 @@ class Sampler:
                 name,
             )
         touched = {r[0] for r in readings} | set(gone) if native else None
-        if native and network is not None:
+        if touched is not None and network is not None:
             from .darwin_network import merge
 
             self.network_pids = merge(rows, self.network_pids, touched, network)

@@ -1,7 +1,10 @@
 """Inspector previews for one process lifetime, bounded by the displayed trend."""
 
+from __future__ import annotations
+
 import math
 import threading
+from typing import TYPE_CHECKING, Literal, overload
 
 from gyldan_core import Condition, PropertyType, PropertyValue
 from gyldan_core import Test as Predicate
@@ -9,6 +12,19 @@ from gyldan_core.errors import NotThere
 
 from .chart import Series
 from .records import METRICS
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+    from concurrent.futures import Future
+    from pathlib import Path
+    from threading import Event
+
+    from gyldan_shared import CoreHandle
+
+    from ._types import Check, Fields
+    from .model import Row, Snapshot
+    from .recording_schema import View
+    from .timeline import HistoryWorker
 
 COUNTERS = {
     "disk_read_bytes": "B/s",
@@ -21,7 +37,10 @@ COUNTERS = {
 }
 
 
-def _values(row, sample):
+type Usage = dict[int, Fields | None]
+
+
+def _values(row: Row, sample: Snapshot) -> Fields:
     return {
         **{key: getattr(row, key) for key in METRICS},
         "clock": sample.clock,
@@ -29,7 +48,7 @@ def _values(row, sample):
     }
 
 
-def rate(previous, current, key):
+def rate(previous: Fields | None, current: Fields | None, key: str) -> float | None:
     if not previous or not current or previous["epoch"] != current["epoch"]:
         return None
     elapsed = current["clock"] - previous["clock"]
@@ -42,7 +61,14 @@ def rate(previous, current, key):
 from .store import Reader, _entries, _resolve, _state
 
 
-def _matches(fixed, concept, key, value, kind, fields):
+def _matches(
+    fixed: CoreHandle,
+    concept: str,
+    key: str,
+    value: int | str,
+    kind: PropertyType,
+    fields: tuple[str, ...],
+) -> Iterator[tuple[str, Fields]]:
     condition = Condition.leaf(key, Predicate.equals(PropertyValue(value, kind)))
     after = None
     while True:
@@ -55,7 +81,7 @@ def _matches(fixed, concept, key, value, kind, fields):
             break
 
 
-def _metric_ids(fixed, pid, birth, boot):
+def _metric_ids(fixed: CoreHandle, pid: int, birth: int, boot: str) -> Iterator[str]:
     for process, fields in _matches(
         fixed, "Process", "pid", pid, PropertyType.NUMBER, ("boot", "birth")
     ):
@@ -71,10 +97,15 @@ def _metric_ids(fixed, pid, birth, boot):
                 yield identity
 
 
-def read_usage(root, identity, versions, stop):
+def read_usage(
+    root: Path,
+    identity: tuple[str, str, int, int],
+    versions: Sequence[int],
+    stop: Event,
+) -> Usage:
     """Resolve the metrics link once per bucket, newest snapshot first."""
     recording, boot, pid, birth = identity
-    result = dict.fromkeys(versions)
+    result: Usage = dict.fromkeys(versions)
     with Reader(root, recording) as reader:
         head = reader.h.snapshot(committed=True)
         state = _state(head, reader.session)
@@ -96,6 +127,7 @@ def read_usage(root, identity, versions, stop):
             switched = child is None or child.get_id() != bucket.handle
             if switched:
                 child = _resolve(reader.h, bucket.handle)
+            assert child is not None
             fixed = child.at(change)
             if switched:
                 ids = tuple(_metric_ids(fixed, pid, birth, boot))
@@ -108,11 +140,12 @@ def read_usage(root, identity, versions, stop):
                 if finished and finished.value:
                     continue
                 sample = fixed.get_instance(bucket.sample)
-                result[version] = {
+                reading: Fields = {
                     key: prop.value if (prop := metric.get_property_or(key)) else None
                     for key in METRICS
                 }
-                result[version].update(
+                result[version] = reading
+                reading.update(
                     clock=sample.get_property_or("clock").value,
                     epoch=sample.get_property_or("epoch").value,
                 )
@@ -123,20 +156,31 @@ def read_usage(root, identity, versions, stop):
 class ProcessTrend:
     """Use live rows immediately. Backfill cold history on the panel's worker."""
 
-    def __init__(self, worker, guard, refresh):
+    def __init__(
+        self,
+        worker: HistoryWorker,
+        guard: Callable[
+            [Callable[[Future[Usage]], None]], Callable[[Future[Usage]], None]
+        ],
+        refresh: Check,
+    ) -> None:
         self.worker, self.refresh = worker, refresh
         self.deliver = guard(self._complete)
-        self.identity = self.pending = self.stop = None
-        self.values = {}
-        self.failed = set()
+        self.identity: tuple[str, str, int, int] | None = None
+        self.pending: Future[Usage] | None = None
+        self.stop: threading.Event | None = None
+        self.values: Usage = {}
+        self.requested: list[int] = []
+        self.failed: set[int] = set()
 
-    def cancel(self):
+    def cancel(self) -> None:
         if self.pending is not None:
             pending, self.pending = self.pending, None
+            assert self.stop is not None
             self.stop.set()
             pending.cancel()
 
-    def _complete(self, future):
+    def _complete(self, future: Future[Usage]) -> None:
         if future is not self.pending:
             return
         self.pending = None
@@ -146,7 +190,18 @@ class ProcessTrend:
             self.failed.update(self.requested)
         self.refresh()
 
-    def series(self, view, row, ended, *, expanded=False):
+    @overload
+    def series(
+        self, view: View, row: Row, ended: bool, *, expanded: Literal[False] = False
+    ) -> tuple[Series, Series]: ...
+    @overload
+    def series(
+        self, view: View, row: Row, ended: bool, *, expanded: Literal[True]
+    ) -> dict[str, Series]: ...
+    def series(
+        self, view: View, row: Row, ended: bool, *, expanded: bool = False
+    ) -> tuple[Series, Series] | dict[str, Series]:
+        assert view.sample is not None
         identity = view.recording, view.boot, row.pid, row.birth
         if identity != self.identity:
             self.cancel()
@@ -166,7 +221,7 @@ class ProcessTrend:
             if version in self.values or version in self.failed:
                 continue
             cached = source.timeline.cached((stamp, view.recording, version))
-            if cached is None:
+            if cached is None or cached.sample is None:
                 missing.append(version)
                 continue
             prior = cached.sample.rows.get(row.pid)

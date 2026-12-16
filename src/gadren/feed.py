@@ -1,5 +1,7 @@
 """Monitor-owned capture, independent of panels and viewer lifetime."""
 
+from __future__ import annotations
+
 import queue
 import random
 import re
@@ -10,6 +12,7 @@ import time
 from contextlib import closing, nullcontext
 from importlib.metadata import version
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import msgspec
 
@@ -19,6 +22,14 @@ from .model import difference
 from .protection import Keys, key_id
 from .store import Machine, Recorder
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator, Iterator
+    from threading import Event
+    from typing import BinaryIO
+
+    from ._types import Delivery, Fields, NetworkSample
+    from .model import Batch
+
 
 def destination(value: str) -> str:
     if not re.fullmatch(r"(?:[\w.][\w.-]*@)?[\w][\w.-]*", value, flags=re.ASCII):
@@ -26,7 +37,7 @@ def destination(value: str) -> str:
     return value
 
 
-def ssh(host, command):
+def ssh(host: str, command: str) -> list[str]:
     return [
         "ssh",
         "-T",
@@ -44,7 +55,7 @@ def ssh(host, command):
     ]
 
 
-def capture(sampler: Sampler, interval_ms: int, stop):
+def capture(sampler: Sampler, interval_ms: int, stop: Event) -> Iterator[Batch]:
     if sys.platform == "darwin":
         from .darwin_network import counters
 
@@ -55,7 +66,12 @@ def capture(sampler: Sampler, interval_ms: int, stop):
         yield from _samples(sampler, interval_ms, stop, network)
 
 
-def _samples(sampler, interval_ms, stop, network):
+def _samples(
+    sampler: Sampler,
+    interval_ms: int,
+    stop: Event,
+    network: Callable[[], NetworkSample] | None,
+) -> Iterator[Batch]:
     previous = None
     period = interval_ms / 1000
     deadline = time.monotonic()
@@ -70,7 +86,7 @@ def _samples(sampler, interval_ms, stop, network):
             return
 
 
-def serve(source, out):
+def serve(source: BinaryIO, out: BinaryIO) -> None:
     start = protocol.read_start(source)
     sampler = Sampler(start["key"])
     interval = start["interval_ms"]
@@ -88,17 +104,21 @@ def serve(source, out):
         )
 
 
-def _remote(machine, key, stop):
+def _remote(
+    machine: Machine, key: bytes, stop: Event
+) -> Generator[Delivery, None, None]:
     cmd = "gadren collect --protocol 2"
     if machine.environment:
         from .remote import launcher
 
         cmd = launcher(machine.environment)
     cmdline = ssh(machine.host, cmd)
-    events = queue.Queue(maxsize=8)
+    events: queue.Queue[tuple[Batch | Fields | Exception, float, float]] = queue.Queue(
+        maxsize=8
+    )
     closed = threading.Event()
 
-    def put(item):
+    def put(item: Batch | Fields | Exception) -> None:
         stamped = item, time.monotonic(), time.time()
         while not closed.is_set():
             try:
@@ -114,8 +134,9 @@ def _remote(machine, key, stop):
         stderr=subprocess.DEVNULL,
     ) as child:
 
-        def pump():
+        def pump() -> None:
             try:
+                assert child.stdin is not None and child.stdout is not None
                 protocol.start(child.stdin, key, machine.interval_ms)
                 child.stdin.close()
                 header = protocol.read_hello(child.stdout, machine.interval_ms)
@@ -144,8 +165,10 @@ def _remote(machine, key, stop):
                 if isinstance(item, Exception):
                     raise item
                 if header is None:
+                    assert isinstance(item, dict)
                     header = item
                     continue
+                assert not isinstance(item, dict)
                 if origin is None and item.base != -1:
                     raise ValueError("missing initial inventory")
                 if origin is not None and item.base == -1 and item.seq != 0:
@@ -171,16 +194,18 @@ def _remote(machine, key, stop):
             reader.join(timeout=2)
 
 
-def _local(machine, key, stop):
+def _local(
+    machine: Machine, key: bytes, stop: Event
+) -> Generator[Delivery, None, None]:
     # Local capture stays in-process to avoid duplicating serialisation work.
     sampler = Sampler(key)
     build = version("gadren")
     # Initialising the per-process inventory can outlast a sample interval.
     # Stamp observations at capture, never when a slow commit finishes.
-    pending = queue.Queue(maxsize=8)
+    pending: queue.Queue[Delivery | Exception] = queue.Queue(maxsize=8)
     closed = threading.Event()
 
-    def produce():
+    def produce() -> None:
         try:
             for batch in capture(sampler, machine.interval_ms, closed):
                 if stop.is_set():
@@ -213,29 +238,29 @@ def _local(machine, key, stop):
 
 
 class Monitor:
-    def __init__(self, root: Path, machine: Machine, count=0):
+    def __init__(self, root: Path, machine: Machine, count: int = 0) -> None:
         self.root = root
         self.machine = machine
         self.stop = threading.Event()
         self.count = count
-        self.error = None
+        self.error: str | None = None
         self.ready = threading.Event()
-        self.name = None
+        self.name: str | None = None
         self.thread = threading.Thread(target=self.run, name="gadren-monitor")
 
-    def start(self):
+    def start(self) -> str:
         self.thread.start()
         self.ready.wait()
         if not self.name:
             raise RuntimeError(self.error)
         return self.name
 
-    def close(self):
+    def close(self) -> None:
         self.stop.set()
         if self.thread.ident is not None:
             self.thread.join()
 
-    def run(self):
+    def run(self) -> None:
         try:
             with Recorder(self.root, self.machine) as writer:
                 self.name = writer.name
@@ -259,7 +284,7 @@ class Monitor:
         finally:
             self.ready.set()
 
-    def _record(self, writer, key):
+    def _record(self, writer: Recorder, key: bytes) -> None:
         source = _remote if self.machine.host else _local
         delay = 1
         written = 0

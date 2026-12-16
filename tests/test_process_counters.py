@@ -1,7 +1,10 @@
 """Process counter availability, identity and namespace isolation."""
 
+from __future__ import annotations
+
 import io
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -10,8 +13,11 @@ from gadren.model import NamespaceTraffic, Row, Snapshot, difference, reduce_bat
 from gadren.protocol import receive, send
 from gadren.store import Machine, Reader, Recorder
 
+if TYPE_CHECKING:
+    from pathlib import Path
 
-def test_macos_summary_pid_reuse_and_unavailable():
+
+def test_macos_summary_pid_reuse_and_unavailable() -> None:
     now = datetime(2026, 12, 16, 0, 0, 0, 100000).timestamp()
     summary = _parse(
         b"time,,bytes_in,packets_out,packets_in,bytes_out,\r\n"
@@ -23,7 +29,7 @@ def test_macos_summary_pid_reuse_and_unavailable():
         7: Row(7, int((now - 1) * 1e6), "worker"),
         8: Row(8, int(now * 1e6), "replacement"),
     }
-    touched = set()
+    touched: set[int] = set()
     previous = merge(rows, set(), touched, summary)
     assert previous == touched == {7}
     assert rows[7].network_bytes_received == 1000
@@ -34,7 +40,7 @@ def test_macos_summary_pid_reuse_and_unavailable():
     assert rows[7].network_bytes_sent is None
 
 
-def test_stream_shared_traffic_and_history(tmp_path):
+def test_stream_shared_traffic_and_history(tmp_path: Path) -> None:
     previous = None
     samples = []
     with Recorder(tmp_path, Machine(bucket=10)) as writer:
@@ -60,6 +66,7 @@ def test_stream_shared_traffic_and_history(tmp_path):
             buf = io.BytesIO()
             send(buf, difference(previous, current))
             writer.append(receive(io.BytesIO(buf.getvalue())), "boot", stamp)
+            assert writer.data is not None
             [shared] = writer.data.records("NetworkNamespace")
             assert shared["properties"]["members"] == (2 if seq < 2 else 1)
             assert shared["properties"].get("sent_bytes") == (seq if stats else None)
@@ -81,7 +88,7 @@ def test_stream_shared_traffic_and_history(tmp_path):
             assert reader.read(offset).sample == expected
 
 
-def test_extended_and_legacy_monitors():
+def test_extended_and_legacy_monitors() -> None:
     previous = None
     wire = io.BytesIO()
     for seq, value in enumerate((None, 0, 42, None)):
@@ -131,7 +138,7 @@ def test_extended_and_legacy_monitors():
         )
 
 
-def test_network_helper_exits_on_abrupt_collector_loss():
+def test_network_helper_exits_on_abrupt_collector_loss() -> None:
     import subprocess
     import sys
 
@@ -151,6 +158,7 @@ with counters(1000) as read:
         [sys.executable, "-c", script], stdout=subprocess.PIPE
     ) as child:
         try:
+            assert child.stdout is not None
             assert child.stdout.readline().strip() == b"ready"
             helpers = psutil.Process(child.pid).children(recursive=True)
             assert any(p.name() == "nettop" for p in helpers)
@@ -164,7 +172,7 @@ with counters(1000) as read:
     assert not remaining
 
 
-def test_close_with_unread_network_report():
+def test_close_with_unread_network_report() -> None:
     import sys
     import time
 
@@ -189,7 +197,7 @@ def test_close_with_unread_network_report():
     assert not psutil.wait_procs(workers, timeout=2)[1]
 
 
-def test_process_rate_needs_continuous_source_clock_and_counter():
+def test_process_rate_needs_continuous_source_clock_and_counter() -> None:
     from gadren.process_chart import rate
 
     field = "network_bytes_sent"

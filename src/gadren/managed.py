@@ -1,5 +1,7 @@
 """Standalone POSIX remote helper, launched only for managed environments."""
 
+from __future__ import annotations
+
 import hashlib
 import os
 import re
@@ -8,9 +10,13 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import BinaryIO
 
 
-def _digest(folder):
+def _digest(folder: Path) -> str:
     h = hashlib.sha256()
     for p in sorted(folder.rglob("*")):
         info = p.lstat()
@@ -28,13 +34,17 @@ def _digest(folder):
     return h.hexdigest()
 
 
-def _private(path):
+def _private(path: Path) -> None:
+    if sys.platform == "win32":
+        raise RuntimeError("managed environments require a POSIX host")
     info = path.lstat()
     if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o022:
         raise PermissionError("untrusted location")
 
 
-def _install(folder, build, filename, checksum, source):
+def _install(
+    folder: Path, build: str, filename: str, checksum: str, source: BinaryIO
+) -> None:
     if not re.fullmatch(
         r"gadren-" + re.escape(build) + r"-[a-zA-Z0-9_.-]+\.whl", filename
     ):
@@ -70,7 +80,17 @@ def _install(folder, build, filename, checksum, source):
             raise ValueError("unexpected installed version")
 
 
-def manage(base, action, identity, build, filename="", checksum="", source=None):
+def manage(
+    base: Path,
+    action: str,
+    identity: str,
+    build: str,
+    filename: str = "",
+    checksum: str = "",
+    source: BinaryIO | None = None,
+) -> None:
+    if sys.platform == "win32":
+        raise RuntimeError("managed environments require a POSIX host")
     import fcntl
 
     if sys.version_info < (3, 12):  # noqa: UP036 - remote bootstrap runs before installation
@@ -119,4 +139,13 @@ def manage(base, action, identity, build, filename="", checksum="", source=None)
 
 
 if __name__ == "__main__":
-    manage(Path.home() / ".gadren-environments", *sys.argv[1:])
+    action, identity, build, *wheel = sys.argv[1:]
+    filename, checksum = wheel if wheel else ("", "")
+    manage(
+        Path.home() / ".gadren-environments",
+        action,
+        identity,
+        build,
+        filename,
+        checksum,
+    )

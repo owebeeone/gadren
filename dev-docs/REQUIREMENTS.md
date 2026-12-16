@@ -14,14 +14,14 @@ intended behaviour. Proposals and open questions appear separately.
 including Linux, Raspberry Pi running Linux ARM64, Windows and macOS including
 Apple silicon. Qualify Gadren itself on each target.
 
-**G2 — Plugins.** Host tools as provider-independent Gryth plugins. Keep
+**G2 — Plugins.** Host tools as Gryth plugins on Qt 6. Keep
 plugin logic, including actions and lifecycle handling, independent of the
 GUI toolkit. Task Manager comprises two separate plugins, Process List and
 Process Inspector. Each supports multiple instances in docked panels or
 separate windows.
 
-**G3 — Views.** Express views declaratively in PyRolyze, independent of the
-GUI toolkit. GRIP delivers reactive state from Gyldan live queries. The same
+**G3 — Views.** Use the Qt 6 backend exclusively for the desktop. Express views
+declaratively in PyRolyze. Keep native controls in the presentation layer. GRIP delivers reactive state from Gyldan live queries. The same
 views work with local and remote data and can query stored history.
 
 **G7 — Storage.** The monitor persists samples in Gyldan on the local
@@ -139,8 +139,8 @@ Use these scenarios to verify the numbered requirements.
 | Requirements | Check and expected outcome |
 | --- | --- |
 | G1 | Install the package in clean environments on every target, including the Pi. Exercise headless and desktop startup. Verify PyPI installation with an authorised release. |
-| G2, G3 | Run both plugins unchanged on two providers. Inspect their views, actions and lifecycle code. Toolkit dependencies or provider-specific branches in plugin logic fail this check even if both runs succeed. |
-| G4, G11 | On each provider, dock and undock two lists and two inspectors. Change one list's sort and filter. Verify independent state, GRIP updates, system totals and per-process values against a known workload. Inspect an exited process and inaccessible fields. |
+| G2, G3 | Run both plugins with Qt 6. Verify that actions and lifecycle code stay independent of widgets and the headless collector runs without Qt. |
+| G4, G11 | On Qt 6, dock and undock two lists and two inspectors. Change one list's sort and filter. Verify independent state, GRIP updates, system totals and per-process values against a known workload. Inspect an exited process and inaccessible fields. |
 | G7, G8 | Start a monitor without panels. Attach multiple readers and exercise supported independent writers. Reopen history after restart. Verify view-only starts no collector, closing a panel preserves monitoring and closing the combined UI stops only its own monitors. |
 | G6, G9, G10 | Select local and remote sources from stored `Machine` settings. Simulate SSH with real TAUT frames and verify local persistence. Check preinstalled and opt-in setup paths, including fallback. Interrupt and restore the stream. Verify increasing retry delays and a visible history gap. Repeat on an authorised remote host. |
 | G5 | Benchmark representative workloads at one sample per second on each target, including Raspberry Pi. Sum CPU time across participating processes per host, divide by elapsed time and multiply by 100. Compare headless and combined totals with their strict limits. |
