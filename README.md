@@ -30,16 +30,38 @@ script in the environment's Scripts directory.
 - Scroll through every matching process with the wheel, trackpad or scrollbar.
   Filter by name or PID and click a heading to sort. A live update keeps your
   scroll position. Changing the filter or sort starts at the top.
-  CPU per process is expressed relative to one core. The system figure covers all cores. RSS is resident
+  In Qt and Tk, drag the bottom scrollbar to browse additional sortable
+  columns while PID and process name stay in view. Disk bytes, network
+  bytes, packets and idle wake-ups here are recorded counters. An em dash
+  indicates an unavailable reading. Parent PID and group ID describe the
+  selected sample, so they can change when you rewind.
+  CPU per process is expressed relative to one core. The system figure covers all cores.
+  Each new Sample also stores `cpu_per_core` as an ordered Gyldan list.
+  Index zero is the first logical CPU reported by the operating system.
+  Each value is a percentage from 0 to 100 for that interval. Open the
+  Sample inspector in Gyldan Admin to view the entries. Older recordings
+  and collectors can lack this list. RSS is resident
   memory. A dash denotes unavailable data, including the first CPU interval.
-- Click a process row to open its own Inspector. Open another list from
+- Click a process row to open its own Inspector. Its CPU and resident memory
+  graphs show up to 60 consecutive samples for that process ending at the
+  selected time. Hover for a value and timestamp. Click a reading to move
+  the original Process List to that sample. If the list has closed, Gadren
+  reuses another list for the same recording or opens one.
+  CPU scales in whole cores,
+  with a dashed 100% line when usage exceeds one core. Missing measurements
+  leave gaps. A process with no verified start time shows only one sample.
+  Open another list from
   the Gadren menu to compare two columns side by side. Each has its own
   filter, sort order, history position and scrollbar. Drag tabs to detach
   or dock them. Choose **Gadren → Settings** to change the theme or zoom.
-- **Earlier** steps back one retained observation. **Latest** resumes following
-  the session. For an exited process, go back in the list and select its
-  earlier row. A gap marks a break in continuity. A stopped or silent monitor
-  cannot authorise actions.
+  Gadren saves appearance changes immediately for the next desktop launch.
+- **System CPU** and **Memory in use** show up to 60 machine samples ending
+  at the selected observation. Memory in use is total minus available
+  memory. Charts restart after a recording gap.
+- Drag the history slider left to go back. Move it all the way right to
+  follow the current session. For an exited process, go back in the list
+  and select its earlier row. A gap marks a break in continuity. A stopped
+  or silent monitor cannot authorise actions.
 - **Request exit** asks a verified local process to terminate where supported.
   **Force terminate** stops it immediately. Each opens a separate dialog naming
   the process and PID. Cancel is the default. Closing the dialog cancels.
@@ -69,11 +91,37 @@ profiles.
 
 ## Record and revisit
 
-**Earlier** steps through retained samples across recordings of the same
-machine in receipt order. A notice marks recording boundaries. **History**
-lets you enter a local date and time (`YYYY-MM-DD HH:MM:SS`) and **Go** to
-the last retained sample at or before that second. **Latest** returns to the
+The slider counts retained samples across recordings of the same machine in
+receipt order. Use the small circular chevrons or the arrow keys for single
+steps. A loading indicator stays visible while the previous table remains on
+screen. A notice marks a change of recording. The right end returns to the
 current feed. Browsing history never merges or rewrites recordings.
+
+Open **Graph** and use the **Metrics** dropdown beside the time range to
+compare system CPU, memory, disk reads and writes, and network bytes and
+packets in each direction. Machine-wide I/O uses the operating system's
+counters. Start a new recording to collect these fields. Older recordings
+remain readable and leave those lines blank.
+
+Choose **Graph process metrics** in an Inspector for the selected process's
+60-sample history. Each tab has its own **Metrics** selection. Choose one unit for
+a shared scale, two for left and right scales, or more for aligned plots.
+Hover for readings at one instant. Click a reading to jump to that sample.
+Disk, network, packet and wake-up rates use elapsed time on the monitored
+machine. A missing counter, a reset or a new sampling session breaks the rate
+series. Shared Linux namespace traffic stays separate from process traffic.
+
+Open **CPU Cores** from the Gadren menu for a total above one chart per
+logical CPU. The grid responds to the monitored machine and panel width.
+All charts share a time range and a 0–100% scale. Hover for a value and
+time, or click a point to inspect the matching Process List sample.
+Missing readings leave gaps.
+
+Click a preview to open its Gryth panel, or open **System CPU** or
+**Memory in use** from the Gadren menu. A preview passes the machine and
+history selection to the new panel. Each graph then navigates independently.
+The time axis uses local receipt times. The CPU axis runs from zero to 100%
+and the memory axis runs from zero to physical memory in GiB.
 
 ```sh
 gadren monitor --metrics-only --count 30
@@ -91,7 +139,8 @@ Closing a combined application stops its own monitor. Closing a separate
 viewer leaves a headless recorder running. Each launch creates a distinct
 writer session. Opening tools never starts collection.
 
-The default catalog is the user's home directory under `.gadren`. Use
+The record storage probe uses a fresh catalog under `.gadren/records` in
+the user's home directory. It does not migrate previous recordings. Use
 `--store DIRECTORY` consistently to select another private local catalog.
 Keep its contents private. Use a one-second interval for routine monitoring.
 For example, a one-day age limit and a 256 MiB logical limit can be combined.
@@ -100,12 +149,83 @@ For example, a one-day age limit and a 256 MiB logical limit can be combined.
 gadren monitor --metrics-only --interval 1 --bucket 3600 --max-age 86400 --max-bytes 268435456
 ```
 
+Open the catalog directory in Gyldan Admin to see the native fields.
+In new recordings, **main** contains the full schema, machine, session and
+**History** folder. Each named **Bucket** entry stores the ID of an overlay
+directly under main. In **Handles → Map**, select a child to query its
+samples, processes and metrics. The same child can query **Folder** and
+**Bucket**. The entries in **History** identify the retained buckets.
+Main contains the concept definitions but no process or sample rows.
+Gadren follows the directory automatically across rotations. Older native
+single-handle recordings stay readable.
+
+In each bucket, each process lifetime has a **Process** record for identity, name and
+protected details, and a **ProcessMetrics** record that links back to it.
+Gadren writes each available metric initially, then changes just the properties
+that differ. An unavailable reading removes its previous value. Use the
+record's Gyldan history to see when it changed. Reusing a PID creates a new
+pair. `observed_at` is the first time the monitor saw this process in the
+recording, in Unix seconds. It survives bucket rotation. `closed_at` is
+when the monitor stopped observing it. **Sample** holds system counters and timestamps. Its version and the
+process changes commit together. **Machine** and **Session** hold configuration
+and recording state.
+
+In Gyldan Admin, query **ProcessMetrics** on the current bucket with
+`finished = false` for lifetimes active at that sample, or `finished = true`
+for closed lifetimes. Closing a lifetime writes a final version of its metrics
+record in the same transaction as `closed_at`. The last measured values remain
+available for inspection. A closed lifetime can also mean that Gadren lost
+track of the process identity. Only a confirmed exit sets `exit_version`.
+A historical bucket reflects its own last sample. Recordings created before
+the flag was introduced lack this field.
+
 All times are in seconds. Both limits are optional and off by default. Each
-applies to that recording. Buckets start with a complete snapshot. Limits
+applies to that recording. The logical byte estimate counts a complete
+inventory at bucket boundaries and changes between boundaries. It excludes
+database overhead. Every bucket starts with an independent baseline.
+Between boundaries, unchanged metrics keep their existing versions. Limits
 expire the oldest data first. A baseline larger than the size limit stops
 recording. **Logical expiry does not reclaim disk space.** Shared journals
-retain history. Monitor free space separately. `sessions --usage` reports
-retained payload bytes, file lengths and allocated bytes where available.
+retain history. Removing a folder entry only withdraws that bucket from
+Gadren. It can still be accessed directly in Gyldan Admin. Monitor free
+space separately. `sessions --usage` reports
+estimated retained bytes, file lengths and allocated bytes where available.
+See the [record storage measurements](dev-docs/ProcessRecords.md).
+
+## Process counters
+
+Inspect a process to see its operating system readings. The collector
+resolves the account on the monitored machine. Kind, effective user ID and
+account name are ordinary Process fields when available, including in
+metrics-only recordings. Account names are visible to readers of the catalog.
+The inspector shows a dash for unavailable values and preserves measured zeros.
+
+The Process record also stores the observed parent process ID (`ppid`) and
+process group ID (`pgid`) on macOS and Linux. Windows reports the parent ID
+when available and leaves the group ID unset. Reparenting and changes of
+group update the same Process record. The IDs describe the selected sample.
+A PID may later refer to a different process. Older recordings omit both fields.
+
+- On macOS, the native extension reports Apple or Intel architecture,
+  cumulative package idle wake-ups, and bytes read from and written to disk
+  where permitted. A single `nettop` process supplies per-process traffic
+  summaries without endpoint details. These counters reflect the latest
+  available report, may reset, and may lag the process sample. Absence from
+  the report leaves traffic unavailable.
+- Linux uses process I/O counters for disk bytes. Each process with a known
+  network namespace links to one shared NetworkNamespace record per bucket
+  and boot. Shared traffic sums interface counters including loopback once
+  per namespace. Inspect the shared section for the number of observed
+  processes and totals. Traffic is never divided among member processes.
+- Windows records an account name when available. General process I/O totals
+  cannot isolate disk traffic. Disk and network counters remain unavailable
+  until a source can attribute them.
+- GPU percentage and cumulative GPU time in nanoseconds have optional fields.
+  Current collectors leave them unset pending a verified data source.
+
+New recordings include these fields. Older recordings remain readable.
+A monitor requests extended counters during the TAUT handshake. Older
+monitors continue receiving the original field set.
 
 ## Protected details
 

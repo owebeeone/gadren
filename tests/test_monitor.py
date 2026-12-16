@@ -43,7 +43,13 @@ def test_installed_monitor(tmp_path, remote):
         v = reader.read()
         assert v.status == "stopped"
         assert len(v.sample.rows) > 0 and v.sample.seq == 2
-        assert reader.read(2).sample.seq == 0
+        assert v.sample.cpu_per_core
+        assert any(p.ppid is not None for p in v.sample.rows.values())
+        if sys.platform == "darwin" or sys.platform.startswith("linux"):
+            assert any(p.pgid is not None for p in v.sample.rows.values())
+        assert all(0 <= value <= 100 for value in v.sample.cpu_per_core)
+        first = reader.read(2).sample
+        assert first.seq == 0 and first.cpu_per_core
         assert not any(row.sealed for row in v.sample.rows.values())
 
 

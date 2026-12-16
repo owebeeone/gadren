@@ -4,7 +4,7 @@ import io
 
 import pytest
 
-from gadren.model import Row, Snapshot, difference, reduce_batch
+from gadren.model import Row, Snapshot, SystemIO, difference, reduce_batch
 from gadren.protocol import receive, send
 
 
@@ -13,8 +13,18 @@ def test_worked_stream():
     c = Row(51, 2, "C")
     d = Row(42, 3, "D")
     snapshots = [
-        Snapshot("e", 0, 10, 30, 100, 40, {42: a}),
-        Snapshot("e", 1, 11, 40, 100, 30, {42: Row(42, 1, "A", rss=24), 51: c}),
+        Snapshot("e", 0, 10, 30, 100, 40, {42: a}, cpu_per_core=(0.0, 60.0)),
+        Snapshot(
+            "e",
+            1,
+            11,
+            40,
+            100,
+            30,
+            {42: Row(42, 1, "A", rss=24), 51: c},
+            cpu_per_core=(75.5, 4.5),
+            system_io=SystemIO(disk_read_bytes=12345, network_bytes_sent=0),
+        ),
         Snapshot("e", 2, 12, 20, 100, 20, {51: c, 42: d}),
     ]
     buf = io.BytesIO()
@@ -30,6 +40,20 @@ def test_worked_stream():
         state = reduce_batch(state, batch)
         assert state == expected
     assert batch.exits == [(42, 1)]
+    legacy = io.BytesIO()
+    send(legacy, difference(None, snapshots[0]), cores=False)
+    legacy.seek(0)
+    assert receive(legacy).cpu_per_core == ()
+    legacy = io.BytesIO()
+    send(legacy, difference(None, snapshots[1]), system_io=False)
+    assert receive(io.BytesIO(legacy.getvalue())).system_io == SystemIO()
+    with pytest.raises(ValueError):
+        reduce_batch(
+            snapshots[1], batch.copy(system_io=SystemIO(disk_written_bytes=-1))
+        )
+    for bad in (-1.0, 100.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            reduce_batch(snapshots[1], batch.copy(cpu_per_core=(bad,)))
     with pytest.raises(EOFError):
         receive(io.BytesIO(buf.getvalue()[:41]))
     with pytest.raises(ValueError):

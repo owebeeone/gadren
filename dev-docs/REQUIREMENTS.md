@@ -110,11 +110,21 @@ oldest buckets first whenever either configured bound requires it. Track
 logical expiry separately from physical disk usage. New queries must exclude
 expired data while existing readers remain safe.
 
-**Proposed design.** Give each bucket an independent copy-on-write handle
-under a common schema-only parent. Sibling buckets avoid inheriting previous
-samples. Retire expired handles and defer reclamation while readers still
-hold references. Safe retirement and eventual reclamation are assumed future
-Gyldan responsibilities requiring verification.
+**Required storage layout.** Commit the full schema on main before creating
+the first bucket. Give each bucket its own overlay directly under main.
+The current History folder must be queryable from each overlay.
+A retained bucket must survive
+removal of every earlier bucket. Publish its handle ID in the live directory
+after the baseline commits. Readers must be able to navigate across buckets,
+respond to withdrawal and finish already pinned reads. The directory may
+use named folder entries. Expiry must remove the entry from discovery.
+
+**Required Gyldan capability for reclamation.** Retire expired handles and
+defer deletion until every client has released the handle, including readers
+in other processes. The storage provider must prevent new opens during
+retirement and protect all remaining references. This capability is pending.
+A live directory notification is advisory and cannot prove that all clients
+have closed the handle.
 
 **Dependency constraint.** Gyldan Shared requirement SHR-72 in
 `gyldan-shared` (`dev-docs/REQUIREMENTS.md`) retains journal history.
@@ -136,7 +146,7 @@ Use these scenarios to verify the numbered requirements.
 | G5 | Benchmark representative workloads at one sample per second on each target, including Raspberry Pi. Sum CPU time across participating processes per host, divide by elapsed time and multiply by 100. Compare headless and combined totals with their strict limits. |
 | G12 | Inject a fake secret into arguments and environment. Check database files, journals, indexes and logs for plaintext. Verify first-use key creation, unattended capture, authorised recovery, locked-store prompting and safe failure with unavailable keys. |
 | G13 | Use disposable processes to test graceful exit, refusal, cancellation and confirmation of both actions. Check historical selection and denied permission. After target verification, simulate PID reuse while confirmation is pending. Confirm and verify that the stale action fails, the replacement survives and no automatic escalation occurs. |
-| G14 | Cross bucket boundaries with age alone, size alone and both limits. Hold a snapshot across expiry and let its query finish safely. Verify oldest-first exclusion for new readers and for a fresh query outside the snapshot from the same viewer. Reopen the store and measure data and journal space separately before and after reader release. |
+| G14 | Verify sibling handles and independent baselines across rotations with age alone, size alone and both limits. Navigate across handles and verify live directory withdrawal with multiple readers. Hold a snapshot across expiry and let its query finish safely. Verify oldest-first exclusion for new readers and for a fresh query outside the snapshot from the same viewer. Reopen the store and measure data and journal space separately before and after reader release. |
 
 ## Proposals and open decisions
 

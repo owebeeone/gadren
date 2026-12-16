@@ -125,7 +125,14 @@ def test_machine_menu(tmp_path, backend):
 def exercise(root, backend):
     from gadren.desktop import mounted
     from gadren.model import Row, Snapshot, difference
-    from gadren.panels import _state, inspector_form, process_form
+    from gadren.panels import (
+        CPU,
+        MEMORY,
+        _state,
+        graph_form,
+        inspector_form,
+        process_form,
+    )
 
     if backend == "tk":
         import tkinter
@@ -185,7 +192,21 @@ def exercise(root, backend):
             def controls():
                 return {i.id: i for i in process_form(tab)}
 
-            controls()["earlier"].action()
+            def wait_for(predicate):
+                deadline = time.monotonic() + 5
+                while not predicate():
+                    assert time.monotonic() < deadline, desk.errors
+                    desk.delivery.drain()
+                    desk.host.tick()
+                    time.sleep(0.01)
+
+            wait_for(lambda: controls()["timeline"].value == (1, 0))
+            controls()["timeline"].action(1)
+            assert "loading" in controls()
+            controls()["timeline"].action(0)
+            assert not _state(tab).loading and _state(tab).history is None
+            controls()["timeline"].action(1)
+            wait_for(lambda: not _state(tab).loading)
             past = controls()["results"].value
             assert past.view.recording == older.name and not past.view.live()
             assert "boundary" in controls()["notice"].label
@@ -193,24 +214,50 @@ def exercise(root, backend):
             desk.open(past.link(0))
             prior = list(desk.sessions.values())[-1]
             desk.delivery.drain()
+            wait_for(lambda: "process" in {i.id for i in inspector_form(prior)})
             info = {i.id: i for i in inspector_form(prior)}
             assert "Previous" in info["process"].label
             assert not {"grace", "force"}.intersection(info)
-            info["latest"].action()
+            info["timeline"].action(0)
             desk.delivery.drain()
             assert "absent" in {i.id for i in inspector_form(prior)}
-            controls()["latest"].action()
+            controls()["timeline"].action(0)
             assert controls()["results"].value.view.recording == remote.name
-            controls()["history"].action()
-            controls()["local-time"].action("invalid")
-            controls()["go"].action()
-            assert "notice" in controls() and not _state(tab).history
-            controls()["local-time"].action(
-                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(past.view.received))
-            )
-            controls()["go"].action()
-            assert controls()["results"].value.view.recording == older.name
-            assert "local-time" not in controls()
+            assert not {"history", "local-time", "go"}.intersection(controls())
+            controls()["step-back"].action()
+            wait_for(lambda: not _state(tab).loading)
+            for key, plugin, maximum in (
+                ("cpu-chart", CPU, 100),
+                ("mem-chart", MEMORY, 800),
+            ):
+                controls()[key].action()
+                graph = list(desk.sessions.values())[-1]
+                assert graph.tool_id == plugin
+                assert _state(graph).source is _state(tab).source
+                wait_for(
+                    lambda graph=graph: (
+                        "detail-plot" in {i.id for i in graph_form(graph)}
+                    )
+                )
+                plot = next(i.value for i in graph_form(graph) if i.id == "detail-plot")
+                assert plot.maximum == maximum
+                assert plot.times == (past.view.received,)
+                assert _state(graph).history.recording == older.name
+                assert not _state(graph).history.sample.rows
+                assert _state(tab).history.recording == older.name
+                controls()["timeline"].action(0)
+                assert _state(tab).history is None
+                if plugin == MEMORY:
+                    desk.close(tab.id)
+                item = next(i for i in graph_form(graph) if i.id == "detail-plot")
+                item.action(item.value.targets[0])
+                if plugin == MEMORY:
+                    tab = list(desk.sessions.values())[-1]
+                    assert tab.tool_id == "gadren.tasks.list"
+                wait_for(lambda tab=tab: _state(tab).history is not None)
+                assert _state(tab).history.recording == older.name
+                assert _state(tab).source is _state(graph).source
+                desk.close(graph.id)
             assert not desk.errors, desk.errors
 
 

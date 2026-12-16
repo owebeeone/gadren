@@ -3,18 +3,29 @@
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from gryth import ToolLink
 from pyrolyze.desktop import PanelItem as Item
 
+from .chart import Series
+from .columns import COLUMNS, TEXT
 from .control import act
-from .history import query as query_history
+from .history import position
+from .metric_chart import NAMES
+from .model import SystemIO
+from .process_chart import COUNTERS, ProcessTrend, rate
 from .protection import Keys
-from .store import Reader, View, sessions
+from .store import Reader, View
+from .timeline import HistoryWorker
 
 LIST = "gadren.tasks.list"
 INSPECT = "gadren.tasks.inspector"
+GRAPH = "gadren.graph"
+CPU = "gadren.system.cpu"
+CORES = "gadren.system.cores"
+MEMORY = "gadren.system.memory"
+WINDOWS = {60: "1 minute", 600: "10 minutes", 3600: "1 hour", 0: "All"}
 
 
 def host_label(host):
@@ -25,15 +36,29 @@ def when(received):
     return time.strftime("%d %b  %H:%M:%S", time.localtime(received))
 
 
+def _amount(value):
+    if value is None:
+        return "—"
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:,} B" if unit == "B" else f"{value:,.1f} {unit}"
+        value /= 1024
+
+
+def _count(value):
+    return "—" if value is None else f"{value:,}"
+
+
 def size(value):
     return "—" if value is None else f"{value / 1048576:,.1f}"
 
 
-def inspect_link(row, v, recording=None):
+def inspect_link(row, v, recording=None, origin=None):
     return ToolLink(
         INSPECT,
         {
             **({"recording": recording} if recording else {}),
+            **({"origin": origin} if origin is not None else {}),
             "pid": row.pid,
             "birth": row.birth,
             "epoch": v.sample.epoch,
@@ -58,10 +83,30 @@ class State:
     loaded: bool = False
     blocked: bool = False
     detail_page: int = 0
-    time_input: str | None = None
+    window: int = 60
+    metrics: tuple = ("cpu", "rss")
+
+    def toggle(self, key):
+        if key in self.metrics:
+            if len(self.metrics) > 1:
+                self.metrics = tuple(k for k in self.metrics if k != key)
+        else:
+            self.metrics = (*self.metrics, key)
+
+    worker: HistoryWorker | None = None
+    trend: ProcessTrend | None = None
+    target: tuple | None = None
+
+    @property
+    def loading(self):
+        return self.worker is not None and self.worker.pending is not None
 
     def choose(self, key):
-        self.reverse = not self.reverse if self.sort == key else key in ("cpu", "rss")
+        self.reverse = (
+            not self.reverse
+            if self.sort == key
+            else key not in TEXT | {"pid", "uid", "pgid", "ppid"}
+        )
         self.sort = key
 
     def search(self, text):
@@ -70,65 +115,62 @@ class State:
     def seek(self, version, recording=None):
         self.revealed = None
         self.notice = ""
-        self.time_input = None
         self.history = None
         self.blocked = bool(version)
-        if not version:
-            return
-        root = self.source.root
-        try:
-            with Reader(root, self.source.name) as reader:
-                if not recording or recording == self.source.name:
-                    past = reader.read(at=version)
-                else:
-                    machine, _ = reader.metadata()
-                    if recording not in sessions(root):
-                        return
-                    with Reader(root, recording) as other:
-                        past = other.read(at=version)
-                    if past.machine.host != machine.host:
-                        return
-        except Exception:  # noqa: BLE001 - inaccessible history must disable actions
-            return
-        if past.sample:
-            self.blocked = False
-            self.history = past
+        self.target = None
+        if self.trend:
+            self.trend.cancel()
+        if self.worker:
+            self.worker.cancel()
+            if version:
+                self.worker.submit((None, recording or self.source.name, version))
 
-    def browse(self, current, until=None):
+    def slide(self, tip, back):
+        if not back:
+            self.seek(0)
+            return
+        target = self.source.timeline.target(tip, back)
+        if target is None:
+            self.notice = "No retained sample there."
+            return
+        self.jump(target)
+
+    def jump(self, target):
+        self.revealed = None
+        self.target = target
+        self.notice = ""
+        if self.trend:
+            self.trend.cancel()
+        self.worker.submit(target)
+
+    def step(self, tip, direction):
+        # Resolve from the pending destination too, so fast repeated clicks
+        # advance once each while the worker is still reading the first one.
+        selected = self.target or (position(self.history) if self.history else None)
+        count, back = self.source.timeline.scale(tip, selected)
+        self.slide(tip, min(count, max(0, back + direction)))
+
+    def finish(self, future):
+        self.worker.pending = self.worker.stop = None
+        self.target = None
         self.revealed = None
         try:
-            past, skipped = query_history(self.source.root, current, until=until)
+            past, skipped = future.result()
         except Exception:  # noqa: BLE001 - keep the last valid selection
             self.notice = "Could not read history."
             return
-        if not past:
+        if not past or (
+            past.machine.age and past.received + past.machine.age <= time.time()
+        ):
             self.notice = "No retained sample there."
         else:
-            self.time_input = None
+            self.blocked = False
             self.history = past
             self.notice = ""
-            if past.recording != current.recording and until is None:
-                self.notice = f"Recording boundary · {when(past.received)} to {when(current.received)}"
+            if past.recording != self.source.name:
+                self.notice = "Recording boundary · Previous recording"
         if skipped:
             self.notice = (self.notice + " Some recordings are unavailable.").strip()
-
-    def toggle_history(self, v):
-        self.time_input = (
-            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(v.received))
-            if self.time_input is None
-            else None
-        )
-        self.notice = ""
-
-    def jump(self, current):
-        try:
-            value = time.mktime(
-                time.strptime(self.time_input.strip(), "%Y-%m-%d %H:%M:%S")
-            )
-        except (ValueError, OverflowError, OSError):
-            self.notice = "Enter local time as YYYY-MM-DD HH:MM:SS."
-            return
-        self.browse(current, until=value)
 
     def reveal(self, v, row):
         self.revealed = None
@@ -158,6 +200,7 @@ class State:
         try:
             if (
                 self.blocked
+                or self.loading
                 or self.history
                 or not matches(v)
                 or not matches(self.latest)
@@ -167,7 +210,7 @@ class State:
                 return
             # Modal dialogs can run a nested event loop. Check both the selected
             # target and the latest committed observation after the user replies.
-            if self.blocked or self.history or not matches(self.latest):
+            if self.blocked or self.loading or self.history or not matches(self.latest):
                 raise ValueError
             with Reader(self.source.root, self.source.name) as reader:
                 current = reader.read()
@@ -190,10 +233,12 @@ def _state(tab):
 
 
 def _header(s):
+    if s.blocked and s.loading:
+        return None, [Item("loading", "heading", "Loading history…")]
     if s.blocked:
         return None, [
             Item("expired", "hint", "This history is unavailable or expired."),
-            Item("latest", "button", "Latest", lambda: s.seek(0)),
+            Item("return", "button", "Return to current", lambda: s.seek(0)),
         ]
     v = s.history or s.latest
     if not isinstance(v, View):
@@ -209,47 +254,62 @@ def _header(s):
         Item("status", "label", "● " + label.capitalize(), row="time", weight=1.1),
     ]
     if v.sample:
+        items.append(Item("stamp", "label", when(v.received), row="time", weight=1.85))
+        tip = (
+            position(s.latest)
+            if isinstance(s.latest, View) and s.latest.sample
+            else position(v)
+        )
+        selected = s.target or (position(s.history) if s.history else None)
+        timeline = s.source.timeline
+        count, back = timeline.scale(tip, selected)
+        text = f"{back:,} back" if back else "Current"
+        if s.loading:
+            text = f"Loading…  −{back:,}" if s.target else "Loading…"
+        elif not timeline.ready:
+            text = "Indexing…"
         items.extend(
             [
-                Item("stamp", "label", when(v.received), row="time", weight=1.85),
                 Item(
-                    "earlier",
+                    "step-back",
                     "button",
-                    "Earlier",
-                    lambda: s.browse(v),
-                    row="time",
+                    "‹",
+                    lambda: s.step(tip, 1),
+                    enabled=back < count,
+                    row="timeline",
+                    weight=0.48,
                 ),
                 Item(
-                    "history",
-                    "button",
-                    "History",
-                    lambda: s.toggle_history(v),
-                    row="time",
+                    "timeline",
+                    "slider",
+                    "Process history in samples",
+                    lambda n: s.slide(tip, n),
+                    (count, back),
+                    enabled=count > 0,
+                    row="timeline",
+                    weight=3.3,
                 ),
                 Item(
-                    "latest",
+                    "step-forward",
                     "button",
-                    "Latest",
-                    lambda: s.seek(0),
-                    enabled=bool(s.history),
-                    row="time",
+                    "›",
+                    lambda: s.step(tip, -1),
+                    enabled=back > 0,
+                    row="timeline",
+                    weight=0.48,
+                ),
+                Item(
+                    "loading" if s.loading else "distance",
+                    "label",
+                    text,
+                    row="timeline",
+                    weight=1.3,
                 ),
             ]
         )
-        if s.time_input is not None:
-            items.extend(
-                [
-                    Item(
-                        "local-time",
-                        "input",
-                        "YYYY-MM-DD HH:MM:SS",
-                        lambda text: setattr(s, "time_input", text),
-                        s.time_input,
-                        row="jump",
-                        weight=3,
-                    ),
-                    Item("go", "button", "Go", lambda: s.jump(v), row="jump"),
-                ]
+        if s.history and not back:
+            items.append(
+                Item("return", "button", "Return to current", lambda: s.seek(0))
             )
     if v.gap or v.gaps or not v.live() and not s.history:
         text = (
@@ -261,6 +321,206 @@ def _header(s):
     if s.notice:
         items.append(Item("notice", "hint", s.notice))
     return v if v.sample else None, items
+
+
+def _series(v, metric):
+    sample = v.sample
+    trend = v.trend or (
+        (v.version, v.received, sample.cpu, sample.total, sample.available),
+    )
+    times = tuple(p[1] for p in trend)
+    if metric in (CPU, CORES):
+        return Series(times, tuple(p[2] for p in trend), 100, "%")
+    return Series(times, tuple(p[3] - p[4] for p in trend), sample.total, "GiB")
+
+
+def _graph_link(metric, source, view, origin):
+    params = {"recording": source.name, "origin": origin}
+    if view.offset:
+        params.update(history_recording=view.recording, version=view.version)
+    return ToolLink(metric, params)
+
+
+def _open_sample(tab, source, point):
+    desk = tab.desk
+    # A graph can outlive its originating list. Only reuse a tab on this feed.
+    candidates = [
+        t for t in desk.sessions.values() if t.tool_id == LIST and desk.live(t.id)
+    ]
+    candidates.sort(key=lambda t: t.id != tab.params.get("origin"))
+    target = next((t for t in candidates if _state(t).source is source), None)
+    if target is None:
+        result = desk.open(ToolLink(LIST, {"recording": source.name}))
+        target = desk.sessions.get(getattr(result, "tab_id", None))
+        if target is None:
+            _state(tab).notice = "Could not open the Process List."
+            return
+    # Use the plotted recording and version even if a fresh sample arrived.
+    _state(target).jump(point)
+    desk.workbench.select(target.id)
+    for surface in desk.host.views.values():
+        if getattr(surface.mount, "tab", None) is target:
+            surface.raise_list()
+            break
+
+
+def _metric_items(tab, state, items, lines, title, status="", system=False):
+    selected = tuple((key, lines[key]) for key in state.metrics if key in lines)
+    series = replace(selected[0][1], lines=selected)
+    items.append(Item("metric", "heading", title, row="metric", weight=2))
+    options = tuple((key, NAMES[key]) for key in NAMES if key in lines)
+    items.append(
+        Item(
+            "metrics",
+            "button",
+            "Metrics  ▾",
+            state.toggle,
+            value=(state.metrics, options),
+            row="metric",
+            weight=1.25,
+        )
+    )
+    if system:
+        items.append(
+            Item(
+                "menu",
+                "button",
+                WINDOWS[state.window] + "  ▾",
+                lambda seconds: setattr(state, "window", seconds),
+                value=(state.window, WINDOWS),
+                row="metric",
+            )
+        )
+    if not status and all(all(v is None for v in line.values) for _, line in selected):
+        status = "No readings in this range"
+    items.append(Item("period", "label", status or series.period))
+    items.append(
+        Item(
+            "detail-plot",
+            "chart",
+            title + " · " + series.period,
+            lambda point: _open_sample(tab, state.source, point),
+            value=series,
+        )
+    )
+    return items
+
+
+def graph_form(tab):
+    if tab.tool_id == GRAPH and "pid" in tab.params:
+        return inspector_form(tab)
+    state = _state(tab)
+    v, items = _header(state)
+    if not v:
+        return items
+    rows, status, progress = state.source.timeline.window(
+        v,
+        state.window,
+        cores=tab.tool_id == CORES,
+        io=tab.tool_id == GRAPH
+        and any(k in SystemIO.__struct_fields__ for k in state.metrics),
+    )
+    if rows:
+        times = tuple(point[0] for point, _ in rows)
+        cuts = tuple(
+            i
+            for i, (point, values) in enumerate(rows)
+            if i and (values[3] or point[1] != rows[i - 1][0][1])
+        )
+        if tab.tool_id in (CPU, CORES):
+            series = Series(times, tuple(data[0] for _, data in rows), 100, "%", cuts)
+        else:
+            series = Series(
+                times,
+                tuple(data[1] - data[2] for _, data in rows),
+                max(data[1] for _, data in rows),
+                "GiB",
+                cuts,
+            )
+    else:
+        series = _series(v, tab.tool_id)
+    targets = (
+        tuple(p for p, _ in rows)
+        if rows
+        else tuple((stamp, v.recording, version) for version, stamp, *_ in v.trend)
+        or (position(v),)
+    )
+    series = replace(series, progress=progress, targets=targets)
+    if tab.tool_id == GRAPH:
+        cpu = (
+            Series(
+                series.times, tuple(data[0] for _, data in rows), 100, "%", series.cuts
+            )
+            if rows
+            else _series(v, CPU)
+        )
+        cpu = replace(cpu, progress=progress, targets=targets)
+        lines = {"cpu": cpu, "rss": series}
+        breaks = set(series.cuts)
+        for key in SystemIO.__struct_fields__:
+            values = (
+                tuple(
+                    rate(rows[i - 1][1][5], data[5], key)
+                    if i and i not in breaks
+                    else None
+                    for i, (_, data) in enumerate(rows)
+                )
+                if rows and key in state.metrics
+                else (None,) * len(series.times)
+            )
+            peak = max((n for n in values if n is not None), default=0)
+            lines[key] = replace(
+                series, values=values, maximum=max(1, peak), unit=COUNTERS[key]
+            )
+        return _metric_items(
+            tab,
+            state,
+            items,
+            lines,
+            "System metrics",
+            status,
+            True,
+        )
+    title = {CPU: "System CPU", MEMORY: "Memory in use", CORES: "CPU Cores"}[
+        tab.tool_id
+    ]
+    if tab.tool_id == CORES:
+        cores = (
+            tuple(values[4] or () for _, values in rows)
+            if rows
+            else ((),) * (len(targets) - 1) + (v.sample.cpu_per_core,)
+        )
+        if any(cores):
+            series = replace(series, cores=cores)
+        elif not status:
+            status = "No per-core readings in this time range"
+    current = series.label(series.values[-1])
+    if tab.tool_id == CORES:
+        current = "Total  " + current
+    items.extend(
+        [
+            Item("metric", "heading", title, row="metric", weight=1.4),
+            Item("reading", "label", current, row="metric"),
+            Item(
+                "menu",
+                "button",
+                WINDOWS[state.window] + "  ▾",
+                lambda seconds: setattr(state, "window", seconds),
+                value=(state.window, WINDOWS),
+                row="metric",
+                weight=1.15,
+            ),
+            Item("period", "label", status or series.period),
+            Item(
+                "detail-plot",
+                "chart",
+                title + " · " + series.period,
+                lambda point: _open_sample(tab, state.source, point),
+                value=series,
+            ),
+        ]
+    )
+    return items
 
 
 def process_form(tab):
@@ -278,25 +538,42 @@ def process_form(tab):
 
     def key(r):
         x = getattr(r, s.sort)
-        return x.casefold() if s.sort == "name" else (-1 if x is None else x)
+        return x.casefold() if s.sort in TEXT else x
 
-    rows.sort(key=key, reverse=s.reverse)
-    result = ProcessRows(v, tuple(rows), (q, s.sort, s.reverse), s.source.name)
+    present = [r for r in rows if getattr(r, s.sort) is not None]
+    missing = [r for r in rows if getattr(r, s.sort) is None]
+    rows = sorted(present, key=key, reverse=s.reverse) + missing
+    result = ProcessRows(v, tuple(rows), (q, s.sort, s.reverse), s.source.name, tab.id)
     used = sample.total - sample.available
+    cpu = _series(v, CPU)
+    memory = _series(v, MEMORY)
     items.extend(
         [
-            Item("cpu-key", "label", "SYSTEM CPU", row="keys", weight=1.12),
-            Item("mem-key", "label", "MEMORY IN USE", row="keys", weight=1.9),
-            Item("count-key", "label", "PROCESSES", row="keys"),
-            Item("cpu", "label", f"{sample.cpu:.1f}%", row="stats", weight=1.12),
+            Item("cpu-key", "label", "SYSTEM CPU", row="keys"),
+            Item("mem-key", "label", "MEMORY IN USE", row="keys"),
+            Item("cpu", "label", f"{sample.cpu:.1f}%", row="stats"),
             Item(
                 "mem",
                 "label",
                 f"{used / 2**30:.1f} / {sample.total / 2**30:.1f} GiB",
                 row="stats",
-                weight=1.9,
             ),
-            Item("count", "label", f"{len(sample.rows):,}", row="stats"),
+            Item(
+                "cpu-chart",
+                "chart",
+                "Open System CPU · " + cpu.period,
+                lambda: tab.desk.open(_graph_link(CPU, s.source, v, tab.id)),
+                value=cpu,
+                row="charts",
+            ),
+            Item(
+                "mem-chart",
+                "chart",
+                "Open Memory in use · " + memory.period,
+                lambda: tab.desk.open(_graph_link(MEMORY, s.source, v, tab.id)),
+                value=memory,
+                row="charts",
+            ),
             Item(
                 "filter",
                 "input",
@@ -309,19 +586,17 @@ def process_form(tab):
             Item(
                 "results",
                 "label",
-                f"{len(rows):,} of {len(sample.rows):,}",
+                f"{len(rows):,} of {len(sample.rows):,}"
+                if q
+                else f"{len(rows):,} processes",
                 value=result,
                 row="find",
                 weight=1.1,
             ),
         ]
     )
-    for k, title, w in (
-        ("pid", "PID", 1),
-        ("name", "Process", 2.5),
-        ("cpu", "CPU %", 1.17),
-        ("rss", "RSS MiB", 1.52),
-    ):
+    for k, title in COLUMNS.items():
+        w = {"name": 2.5, "cpu": 1.17, "rss": 1.52}.get(k, 1)
         arrow = (" ↓" if s.reverse else " ↑") if s.sort == k else ""
         items.append(
             Item(
@@ -347,19 +622,30 @@ class ProcessRows:
     rows: tuple
     order: tuple
     recording: str
+    origin: int
+    fields: tuple = tuple(COLUMNS)
+    start: int = 0
 
     def link(self, index):
-        return inspect_link(self.rows[index], self.view, self.recording)
+        return inspect_link(self.rows[index], self.view, self.recording, self.origin)
 
     def text(self, index, column):
         row = self.rows[index]
-        if column == 0:
-            return str(row.pid)
-        if column == 1:
-            return row.name or "Restricted"
-        if column == 2:
-            return "—" if row.cpu is None else f"{row.cpu:.1f}"
-        return size(row.rss)
+        key = self.fields[column]
+        value = getattr(row, key)
+        if key == "name":
+            return value or "Restricted"
+        if value is None:
+            return "—"
+        if key in ("cpu", "gpu_percent"):
+            return f"{value:.1f}"
+        if key in ("rss", "shared"):
+            return size(value)
+        if key == "gpu_time_ns":
+            return f"{value / 1e9:,.2f}"
+        if key.endswith("_bytes") or "_bytes_" in key:
+            return _amount(value)
+        return str(value)
 
     def fallback(self, tab):
         # Providers without a virtual table can use the standard scroll panel.
@@ -426,10 +712,12 @@ def inspector_form(tab):
             Item(
                 "absent",
                 "hint",
-                "Process no longer observed in this sample. Choose Earlier to inspect its history.",
+                "Process no longer observed in this sample. Move the slider back to inspect its history.",
             )
         ]
     title = r.name or f"PID {pid}"
+    if tab.tool_id == GRAPH:
+        title += " · Graph"
     if title != tab.title:
         tab.atoms[tab.keys.TITLE].set(title)
     ended = r is v.exits.get(pid)
@@ -441,6 +729,26 @@ def inspector_form(tab):
                 "Identity unavailable. This observation belongs only to this sample.",
             )
         )
+    if tab.tool_id == GRAPH:
+        lines = s.trend.series(v, r, ended, expanded=True)
+        return _metric_items(
+            tab,
+            s,
+            items,
+            lines,
+            f"{r.name}   ·   PID {pid}",
+            "Some process history is unavailable." if s.trend.failed else "",
+        )
+
+    def open_metrics():
+        params = dict(
+            inspect_link(r, v, s.source.name, tab.params.get("origin")).params
+        )
+        if s.history:
+            params.update(version=v.version, history_recording=v.recording)
+        tab.desk.open(ToolLink(GRAPH, params))
+
+    cpu, memory = s.trend.series(v, r, ended)
     items.extend(
         [
             Item(
@@ -448,20 +756,126 @@ def inspector_form(tab):
                 "heading",
                 f"{r.name}   ·   PID {pid}" + ("   ·   Exited" if ended else ""),
             ),
+            Item("cpu-key", "label", f"CPU  ·  0–{cpu.maximum}%", row="keys"),
+            Item("mem-key", "label", "RESIDENT MEMORY", row="keys"),
             Item(
-                "usage",
+                "cpu",
                 "label",
-                f"CPU   {r.cpu if r.cpu is not None else '—'} %     •     Threads   {r.threads if r.threads is not None else '—'}",
+                cpu.label(r.cpu) if r.cpu is not None else "—",
+                row="stats",
             ),
             Item(
-                "memory",
+                "mem",
                 "label",
-                f"Resident   {size(r.rss)} MiB     •     Shared   {size(r.shared)} MiB",
+                memory.label(r.rss) if r.rss is not None else "—",
+                row="stats",
+            ),
+            Item(
+                "process-cpu",
+                "chart",
+                "Process CPU · " + cpu.period,
+                lambda point: _open_sample(tab, s.source, point),
+                value=cpu,
+                row="process-charts",
+            ),
+            Item(
+                "process-rss",
+                "chart",
+                "Resident memory · " + memory.period,
+                lambda point: _open_sample(tab, s.source, point),
+                value=memory,
+                row="process-charts",
             ),
         ]
     )
+    items.append(Item("open-metrics", "button", "Graph process metrics", open_metrics))
+    if s.trend.failed:
+        items.append(Item("partial", "hint", "Some process history is unavailable."))
+    items.extend(
+        [
+            Item(
+                "owner",
+                "label",
+                f"User   {r.username or '—'}     •     UID   {r.uid if r.uid is not None else '—'}",
+            ),
+            Item(
+                "parentage",
+                "label",
+                f"Parent PID   {r.ppid if r.ppid is not None else '—'}     •     Process group   {r.pgid if r.pgid is not None else '—'}",
+            ),
+            Item(
+                "kind",
+                "label",
+                f"Kind   {r.kind or '—'}     •     Idle wake-ups   {_count(r.idle_wakeups)}",
+            ),
+            Item(
+                "usage",
+                "label",
+                f"Threads   {_count(r.threads)}     •     Shared memory   {_amount(r.shared)}",
+            ),
+            Item(
+                "gpu",
+                "label",
+                f"GPU   {f'{r.gpu_percent:g}%' if r.gpu_percent is not None else '—'}     •     GPU time   {f'{r.gpu_time_ns / 1e9:.3f} s' if r.gpu_time_ns is not None else '—'}",
+            ),
+            Item(
+                "disk",
+                "label",
+                f"Disk read   {_amount(r.disk_read_bytes)}     •     Written   {_amount(r.disk_written_bytes)}",
+            ),
+            Item(
+                "traffic",
+                "label",
+                f"Sent   {_amount(r.network_bytes_sent)}     •     Received   {_amount(r.network_bytes_received)}",
+            ),
+            Item(
+                "packets",
+                "label",
+                f"Packets sent   {_count(r.network_packets_sent)}     •     Received   {_count(r.network_packets_received)}",
+            ),
+        ]
+    )
+    if r.netns:
+        traffic = v.sample.namespaces.get(r.netns)
+        members = sum(p.netns == r.netns for p in v.sample.rows.values())
+        items.extend(
+            [
+                Item(
+                    "ns-title",
+                    "heading",
+                    f"Shared network traffic  ·  Namespace {r.netns}",
+                ),
+                Item(
+                    "ns-count",
+                    "hint",
+                    f"{members} monitored processes  ·  All interfaces including loopback",
+                ),
+            ]
+        )
+        if traffic:
+            items.extend(
+                [
+                    Item(
+                        "ns-bytes",
+                        "label",
+                        f"Sent   {_amount(traffic.sent_bytes)}     •     Received   {_amount(traffic.received_bytes)}",
+                    ),
+                    Item(
+                        "ns-packets",
+                        "label",
+                        f"Packets sent   {_count(traffic.sent_packets)}     •     Received   {_count(traffic.received_packets)}",
+                    ),
+                ]
+            )
+        else:
+            items.append(
+                Item(
+                    "ns-missing", "hint", "Shared counters unavailable for this sample"
+                )
+            )
     can_act = (
-        not s.history
+        not s.loading
+        and not s.history
         and v.live()
         and v.sample.epoch == tab.params["epoch"]
         and not ended

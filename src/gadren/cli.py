@@ -6,7 +6,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from .feed import Monitor, destination, serve
-from .store import Machine, sessions
+from .store import Machine, default_store, sessions
 
 
 def positive(value):
@@ -42,7 +42,7 @@ def main():
     p.add_argument(
         "--store",
         type=Path,
-        default=Path.home() / ".gadren",
+        default=default_store(),
         help="local Gyldan catalog",
     )
     p.add_argument("--ssh", type=destination, metavar="[USER@]HOST")

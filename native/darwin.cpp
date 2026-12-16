@@ -4,6 +4,7 @@
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <algorithm>
 #include <memory>
@@ -22,6 +23,13 @@ struct Reading {
     long long rss = -1;
     int threads = -1;
     char name[64] = {};
+    unsigned int uid = 0;
+    cpu_type_t arch = 0;
+    long long idle_wakeups = -1;
+    long long disk_read = -1;
+    long long disk_written = -1;
+    int ppid = 0;
+    int pgid = 0;
     bool follow = false;
 };
 
@@ -58,9 +66,29 @@ int sweep(std::vector<Reading> &rows) {
         Reading row{p.p_pid, static_cast<U64>(p.p_starttime.tv_sec) * 1000000ULL +
                                 p.p_starttime.tv_usec};
         memcpy(row.name, p.p_comm, sizeof(p.p_comm));
+        row.uid = procs[i].kp_eproc.e_ucred.cr_uid;
+        row.ppid = procs[i].kp_eproc.e_ppid;
+        row.pgid = procs[i].kp_eproc.e_pgid;
+        // Validate the PID's lifetime after both additional reads. A denied
+        // counter stays unavailable, independently of CPU and RSS.
+        proc_archinfo arch{};
+        const bool has_arch = proc_pidinfo(row.pid, PROC_PIDARCHINFO, 0, &arch,
+                                           sizeof(arch)) == sizeof(arch);
+        rusage_info_v2 usage{};
+        const bool has_usage = proc_pid_rusage(row.pid, RUSAGE_INFO_V2,
+            reinterpret_cast<rusage_info_t *>(&usage)) == 0;
         proc_taskallinfo info{};
         if (proc_pidinfo(row.pid, PROC_PIDTASKALLINFO, 0, &info, sizeof(info)) == sizeof(info) &&
             birth(info.pbsd) == row.birth && row.birth != 0) {
+            row.uid = info.pbsd.pbi_uid;
+            if (has_arch) {
+                row.arch = arch.p_cputype;
+            }
+            if (has_usage) {
+                row.idle_wakeups = static_cast<long long>(usage.ri_pkg_idle_wkups);
+                row.disk_read = static_cast<long long>(usage.ri_diskio_bytesread);
+                row.disk_written = static_cast<long long>(usage.ri_diskio_byteswritten);
+            }
             const auto &t = info.ptinfo;
             row.cpu_ns = static_cast<long long>(
                 static_cast<long double>(t.pti_total_user + t.pti_total_system) *
@@ -108,6 +136,9 @@ int compare(Readings &rows, const Readings &old, int slot,
         const bool reset = !r.birth || r.birth != it->birth || r.cpu_ns != it->cpu_ns;
         r.follow = reset && r.cpu_ns >= 0;
         if (reset || it->follow || r.rss != it->rss || r.threads != it->threads ||
+            r.ppid != it->ppid || r.pgid != it->pgid ||
+            r.disk_read != it->disk_read || r.disk_written != it->disk_written ||
+            r.uid != it->uid || r.arch != it->arch || r.idle_wakeups != it->idle_wakeups ||
             r.pid % 120 == slot || strcmp(r.name, it->name) != 0) {
             emit.push_back(i);
         }
@@ -157,8 +188,17 @@ PyObject *sample(PyObject *, PyObject *args) {
     Py_ssize_t index = 0;
     for (auto i : emit) {
         const auto &row = (*rows)[i];
-        PyObject *item = Py_BuildValue("(iKLLiy)", row.pid, row.birth,
-                                      row.cpu_ns, row.rss, row.threads, row.name);
+        const char *kind = nullptr;
+        if (row.arch == CPU_TYPE_ARM64 || row.arch == CPU_TYPE_ARM) {
+            kind = "Apple";
+        } else if (row.arch == CPU_TYPE_X86_64 || row.arch == CPU_TYPE_X86) {
+            kind = "Intel";
+        }
+        PyObject *item = Py_BuildValue("(iKLLiyOIzLOLLOii)", row.pid, row.birth,
+                                      row.cpu_ns, row.rss, row.threads, row.name,
+                                      Py_None, row.uid, kind, row.idle_wakeups,
+                                      Py_None, row.disk_read, row.disk_written,
+                                      Py_None, row.ppid, row.pgid);
         if (!item || PyList_SetItem(changed, index++, item) < 0) {
             Py_DECREF(changed);
             return nullptr;

@@ -6,20 +6,30 @@ from tkinter import ttk
 from tkinter.font import Font
 
 from .appearance import button_style, label_style, mix
+from .columns import SCROLL, TEXT
 
 
 def style_scrollbar(bar, theme):
     """Use a stretchable, rounded thumb and retain ttk's native drag bindings."""
     style = ttk.Style(bar)
     palette = "".join(c[1:] for c in (theme.window, theme.border, theme.faint))
-    name = f"Gadren{palette}.Vertical.TScrollbar"
+    sideways = str(bar.cget("orient")) == "horizontal"
+    direction = "Horizontal" if sideways else "Vertical"
+    name = f"Gadren{palette}.{direction}.TScrollbar"
     thumb = name + ".thumb"
     if thumb not in style.element_names():
         images = []
         for color in (theme.border, theme.faint):
-            image = tk.PhotoImage(master=bar, width=10, height=24)
+            image = tk.PhotoImage(
+                master=bar, width=24 if sideways else 10, height=10 if sideways else 24
+            )
             for y, inset in enumerate((3, 1, 1) + (0,) * 18 + (1, 1, 3)):
-                image.put(color, to=(inset, y, 10 - inset, y + 1))
+                image.put(
+                    color,
+                    to=(y, inset, y + 1, 10 - inset)
+                    if sideways
+                    else (inset, y, 10 - inset, y + 1),
+                )
             images.append(image)
         # Styles belong to the interpreter, including after a panel closes.
         setattr(bar._root(), name, images)
@@ -33,8 +43,10 @@ def style_scrollbar(bar, theme):
             sticky="nswe",
         )
         trough = name + ".trough"
-        track = tk.PhotoImage(master=bar, width=10, height=1)
-        track.put(theme.window, to=(0, 0, 10, 1))
+        track = tk.PhotoImage(
+            master=bar, width=1 if sideways else 10, height=10 if sideways else 1
+        )
+        track.put(theme.window, to=(0, 0, track.width(), track.height()))
         images.append(track)
         style.element_create(trough, "image", track, sticky="nswe")
         style.layout(
@@ -53,7 +65,7 @@ class ProcessTable:
             colors = button_style(theme, item)
             anchor = (
                 "e"
-                if item.id in ("sort-pid", "sort-cpu", "sort-rss")
+                if item.row == "sort" and item.id[5:] not in TEXT
                 else "w"
                 if item.kind == "card"
                 else "center"
@@ -67,7 +79,15 @@ class ProcessTable:
                     foreground=colors.ink,
                     font=("Helvetica", -size, "bold"),
                     anchor=anchor,
-                    padding=(5, 0, 20 if item.id == "sort-rss" else 5, 0),
+                    padding=(
+                        5,
+                        0,
+                        20
+                        if item.row == "sort"
+                        and item.id[5:] == surface.items["results"].value.fields[-1]
+                        else 5,
+                        0,
+                    ),
                     focuscolor=theme.link,
                 )
                 style.map(
@@ -94,7 +114,7 @@ class ProcessTable:
             if item.id == "results":
                 control.configure(anchor="e")
 
-    def __init__(self, parent, open_link):
+    def __init__(self, parent, open_link, scroll_fields):
         self.open_link = open_link
         self.data = None
         self.frame = tk.Frame(parent)
@@ -102,6 +122,16 @@ class ProcessTable:
         self.body = parent
         self.canvas = tk.Canvas(self.frame, highlightthickness=0, takefocus=True)
         self.bar = ttk.Scrollbar(self.frame, command=self.canvas.yview)
+        self.scroll_fields = scroll_fields
+        self.hbar = ttk.Scrollbar(
+            self.frame, orient="horizontal", command=self._horizontal
+        )
+        self.canvas.bind(
+            "<Shift-MouseWheel>",
+            lambda event: self._horizontal(
+                "scroll", -1 if event.delta > 0 else 1, "units"
+            ),
+        )
         self.bar.pack(side="right", fill="y")
         self.canvas.pack(fill="both", expand=True)
         self.canvas.configure(yscrollcommand=self._scroll)
@@ -117,6 +147,17 @@ class ProcessTable:
         self.canvas.bind("<Next>", lambda _: self.canvas.yview_scroll(1, "pages"))
         self._pressed = None
         self._style = None
+
+    def _horizontal(self, command, value, units=None):
+        if self.data:
+            count = len(self.columns) - 2
+            offset = (
+                round(float(value) * len(SCROLL))
+                if command == "moveto"
+                else self.data.start + int(value) * (count if units == "pages" else 1)
+            )
+            self.scroll_fields(max(0, min(len(SCROLL) - count, offset)))
+        return "break"
 
     def _scroll(self, first, last):
         self.bar.set(first, last)
@@ -163,15 +204,31 @@ class ProcessTable:
         bottom = offset > 0 and canvas.yview()[1] >= 1
         first = columns[0]
         width = columns[-1][0] + columns[-1][2] - first[0]
-        style = (columns, top, height, font, theme, total)
+        style = (columns, top, height, font, theme, total, data.fields)
         if self._style != style:
             self._style = style
             style_scrollbar(self.bar, theme)
+            style_scrollbar(self.hbar, theme)
+            if len(columns) - 2 < len(SCROLL):
+                self.hbar.pack(side="bottom", fill="x", before=canvas)
+                self.hbar.set(
+                    data.start / len(SCROLL),
+                    (data.start + len(columns) - 2) / len(SCROLL),
+                )
+            else:
+                self.hbar.pack_forget()
             self.step = first[3]
             self.columns = columns
             self.theme = theme
             self.stripe = mix(theme.window, theme.panel, 0.47)
-            self.inks = (theme.muted, theme.text, theme.number, theme.number)
+            self.inks = tuple(
+                theme.muted
+                if key == "pid"
+                else theme.text
+                if key in TEXT
+                else theme.number
+                for key in data.fields
+            )
             self.font = Font(root=canvas, font="TkDefaultFont")
             self.font.configure(size=-font)
             self.body.coords(self.slot, first[0], top)
@@ -210,9 +267,9 @@ class ProcessTable:
                 )
             for column, (x, _, w, _) in enumerate(self.columns):
                 x -= self.columns[0][0]
-                right = column != 1
+                right = self.data.fields[column] not in TEXT
                 text = self.data.text(index, column).replace("\n", " ")
-                if column == 1 and self.font.measure(text) > w - 12:
+                if not right and self.font.measure(text) > w - 12:
                     while text and self.font.measure(text + "…") > w - 12:
                         text = text[:-1]
                     text += "…"

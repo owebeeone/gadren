@@ -30,6 +30,9 @@ gadren = "gadren.cli:main"
 [project.entry-points."gryth.plugins"]
 processes = "gadren.desktop:processes"
 inspector = "gadren.desktop:inspector"
+graph = "gadren.desktop:graph"
+system_cpu = "gadren.desktop:system_cpu"
+memory_usage = "gadren.desktop:memory_usage"
 
 [tool.scikit-build]
 wheel.py-api = "cp312"

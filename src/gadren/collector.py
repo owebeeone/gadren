@@ -5,13 +5,44 @@ import os
 import sys
 import time
 import uuid
+from functools import lru_cache
 from typing import NamedTuple
 
 import msgspec
 import psutil
 
-from .model import Row, Snapshot
+from .model import NamespaceTraffic, Row, Snapshot, SystemIO
 from .protection import protect
+
+
+def system_io():
+    # System counters have a different scope to the optional per-process
+    # counters. Preserve partial availability and detect resets ourselves.
+    values = {}
+    for read, fields in (
+        (
+            psutil.disk_io_counters,
+            {"disk_read_bytes": "read_bytes", "disk_written_bytes": "write_bytes"},
+        ),
+        (
+            psutil.net_io_counters,
+            {
+                "network_bytes_received": "bytes_recv",
+                "network_bytes_sent": "bytes_sent",
+                "network_packets_received": "packets_recv",
+                "network_packets_sent": "packets_sent",
+            },
+        ),
+    ):
+        try:
+            counters = read(nowrap=False)
+        except (OSError, NotImplementedError, psutil.Error):
+            continue
+        for key, attr in fields.items():
+            value = getattr(counters, attr, None)
+            if value is not None and value >= 0:
+                values[key] = value
+    return SystemIO(**values)
 
 
 def boot_id():
@@ -30,31 +61,63 @@ def boot_id():
     return str(round(psutil.boot_time()))
 
 
+def _linux_stat(pid):
+    from pathlib import Path
+
+    # The process name can itself contain spaces and closing parentheses.
+    data = Path(os.sep, "proc", str(pid), "stat").read_bytes()
+    return data.rsplit(b")", 1)[1].split()
+
+
 def process_birth(p):
     if sys.platform == "win32":
         from .windows import inspect_target
 
         return inspect_target(p.pid)
     if sys.platform.startswith("linux"):
-        from pathlib import Path
-
         # Kernel start ticks avoid round-tripping high precision via a float.
-        return int(
-            Path(os.sep, "proc", str(p.pid), "stat")
-            .read_bytes()
-            .rsplit(b")", 1)[1]
-            .split()[19]
-        )
+        return int(_linux_stat(p.pid)[19])
     return round(p.create_time() * 1_000_000)
+
+
+@lru_cache(maxsize=1024)
+def _username(uid):
+    # Resolve accounts on the source host, including when collecting over SSH.
+    import pwd
+
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except (KeyError, OSError, OverflowError):
+        return None
 
 
 def portable():
     """psutil's platform extensions provide counters on Linux and Windows."""
+    attrs = ["name", "cpu_times", "memory_info", "num_threads"]
+    attrs.append("username" if sys.platform == "win32" else "uids")
+    linux = sys.platform.startswith("linux")
+    if not linux:
+        attrs.append("ppid")
+    if linux and hasattr(psutil.Process, "io_counters"):
+        attrs.append("io_counters")
     for pid in psutil.pids():
         try:
             p = psutil.Process(pid)
-            birth = process_birth(p)
-            info = p.as_dict(attrs=["name", "cpu_times", "memory_info", "num_threads"])
+            if linux:
+                stat = _linux_stat(pid)
+                birth, ppid, pgid = int(stat[19]), int(stat[1]), int(stat[2])
+            else:
+                birth = process_birth(p)
+                pgid = None
+            info = p.as_dict(attrs=attrs)
+            io = info.get("io_counters")
+            netns = None
+            if linux:
+                from .linux_network import namespace
+
+                netns = namespace(pid)
+            else:
+                ppid = info["ppid"]
             if birth != process_birth(psutil.Process(pid)):
                 raise psutil.AccessDenied(pid)
             cpu = info["cpu_times"]
@@ -67,6 +130,15 @@ def portable():
                 info["num_threads"] or -1,
                 (info["name"] or "Restricted").encode(errors="replace"),
                 getattr(memory, "shared", None),
+                getattr(info.get("uids"), "effective", None),
+                None,
+                None,
+                info.get("username"),
+                getattr(io, "read_bytes", None),
+                getattr(io, "write_bytes", None),
+                netns,
+                ppid,
+                pgid,
             )
         except (psutil.NoSuchProcess, FileNotFoundError):
             continue
@@ -101,6 +173,27 @@ def read_fields(pid, birth):
     return fields
 
 
+class Reading(NamedTuple):
+    """Field order shared with the macOS extension and portable adapter."""
+
+    pid: int
+    birth: int
+    used: int
+    rss: int
+    threads: int
+    raw: bytes
+    shared: int | None = None
+    uid: int | None = None
+    kind: str | None = None
+    wakeups: int | None = None
+    username: str | None = None
+    read_bytes: int | None = None
+    written_bytes: int | None = None
+    netns: str | None = None
+    ppid: int | None = None
+    pgid: int | None = None
+
+
 class Baseline(NamedTuple):
     birth: int
     used: int
@@ -117,11 +210,13 @@ class Sampler:
         self.details = details
         self.previous = {}
         self.inventory = None
+        self.network_pids = set()
         self.rows = {}
         self.touched = None
         self.seq = 0
         self.last = 0
         psutil.cpu_percent()
+        psutil.cpu_percent(percpu=True)
 
     def _metadata(self, pid, birth, prior):
         if not self.key or not birth:
@@ -145,7 +240,7 @@ class Sampler:
         except (psutil.Error, OSError, ValueError, UnicodeError):
             return ("denied", b"", None)
 
-    def sample(self):
+    def sample(self, network=None):
         now = time.monotonic_ns()
         wall = time.time_ns()
         native = sys.platform == "darwin" and self.adapter is sweep
@@ -165,8 +260,26 @@ class Sampler:
             readings = self.adapter()
             current = {}
             rows = {}
+        namespaces = {}
         for reading in readings:
-            pid, birth, used, rss, threads, raw, *extra = reading
+            (
+                pid,
+                birth,
+                used,
+                rss,
+                threads,
+                raw,
+                shared,
+                uid,
+                kind,
+                wakeups,
+                username,
+                read,
+                written,
+                netns,
+                ppid,
+                pgid,
+            ) = Reading(*reading)
             if not native and pid in rows:
                 raise ValueError("ambiguous inventory")
             prev = self.previous.get(pid)
@@ -179,16 +292,33 @@ class Sampler:
             details = self._metadata(
                 pid, birth, prev.details if prev and prev.name == name else None
             )
+            if netns is not None and netns not in namespaces:
+                from .linux_network import read_totals
+
+                counters = read_totals(pid, netns)
+                if counters is not None:
+                    namespaces[netns] = NamespaceTraffic(*counters)
             rows[pid] = Row(
                 pid,
                 birth,
                 name,
                 cpu,
                 rss if rss >= 0 else None,
-                extra[0] if extra else None,
+                shared,
                 threads if threads >= 0 else None,
                 details[0],
                 details[1],
+                kind=kind,
+                netns=netns,
+                ppid=ppid,
+                pgid=pgid,
+                uid=uid,
+                username=_username(uid) if uid is not None else username,
+                idle_wakeups=wakeups if wakeups is not None and wakeups >= 0 else None,
+                disk_read_bytes=read if read is not None and read >= 0 else None,
+                disk_written_bytes=written
+                if written is not None and written >= 0
+                else None,
             )
             current[pid] = Baseline(
                 birth,
@@ -196,6 +326,11 @@ class Sampler:
                 details,
                 name,
             )
+        touched = {r[0] for r in readings} | set(gone) if native else None
+        if native and network is not None:
+            from .darwin_network import merge
+
+            self.network_pids = merge(rows, self.network_pids, touched, network)
         if not rows:
             raise RuntimeError("empty process enumeration")
         mem = psutil.virtual_memory()
@@ -208,11 +343,14 @@ class Sampler:
             mem.available,
             rows,
             wall,
+            tuple(psutil.cpu_percent(percpu=True)),
+            namespaces,
+            system_io(),
         )
         self.last = now
         self.previous = current
         self.rows = rows
         self.inventory = inventory
-        self.touched = ([r[0] for r in readings] + gone) if native else None
+        self.touched = touched
         self.seq += 1
         return result

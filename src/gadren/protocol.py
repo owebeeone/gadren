@@ -5,9 +5,11 @@ from typing import BinaryIO
 
 import msgspec
 from taut.ir.dsl import (
+    BOOL,
     BYTES,
     FLOAT,
     INT,
+    MISSING_OK,
     STR,
     F,
     List,
@@ -22,7 +24,7 @@ from taut_shape.stream import _generated as stream
 from taut_shape.stream import wire
 from taut_shape.tool import framing
 
-from .model import FIELDS, Batch, Change, Row
+from .model import FIELDS, Batch, Change, NamespaceTraffic, Row, SystemIO
 
 VERSION = 2
 MAX_FRAME = 1024 * 1024
@@ -31,56 +33,119 @@ CHUNK = MAX_FRAME - 4096
 MAX_PARTS = 256
 TYPES = (STR, FLOAT, INT, INT, INT, STR, BYTES)
 
-SCHEMA = schema(
-    service("Gadren", method("tasks", role="out", shape="stream", out=Ref.Part)),
-    Start=Msg(version=F(1, INT), key=F(2, BYTES), interval_ms=F(3, INT)),
-    Hello=Msg(
-        version=F(1, INT),
-        epoch=F(2, STR),
-        boot=F(3, STR),
-        build=F(4, STR),
-        interval_ms=F(5, INT),
-        platform=F(6, STR),
-    ),
-    Part=Msg(
-        epoch=F(1, STR),
-        seq=F(2, INT),
-        index=F(3, INT),
-        parts=F(4, INT),
-        data=F(5, BYTES),
-    ),
-    Row=Msg(
-        pid=F(1, INT),
-        birth=F(2, INT),
-        **{
-            key: F(i, t, optional=key in {"cpu", "rss", "shared", "threads"})
-            for i, (key, t) in enumerate(zip(FIELDS, TYPES), 3)
-        },
-    ),
-    Patch=Msg(
-        pid=F(1, INT),
-        birth=F(2, INT),
-        mask=F(3, INT),
-        **{
-            key: F(i, t, optional=True)
-            for i, (key, t) in enumerate(zip(FIELDS, TYPES), 4)
-        },
-    ),
-    Exit=Msg(pid=F(1, INT), birth=F(2, INT)),
-    Batch=Msg(
-        epoch=F(1, STR),
-        seq=F(2, INT),
-        base=F(3, INT),
-        clock=F(4, INT),
-        cpu=F(5, FLOAT),
-        total=F(6, INT),
-        available=F(7, INT),
-        wall=F(8, INT),
-        adds=F(9, List(Ref.Row)),
-        changes=F(10, List(Ref.Patch)),
-        exits=F(11, List(Ref.Exit)),
-    ),
-)
+
+EXTRA_TYPES = (STR, INT, STR, INT, FLOAT, INT, INT, INT, INT, INT, INT, INT, STR)
+RELATION_TYPES = (INT, INT)
+assert len(FIELDS) == len(TYPES) + len(EXTRA_TYPES) + len(RELATION_TYPES)
+
+
+def _schema(cores, extended=False, relations=False, system_io=False):
+    types = TYPES + EXTRA_TYPES if extended else TYPES
+    if relations:
+        types += RELATION_TYPES
+    return schema(
+        service("Gadren", method("tasks", role="out", shape="stream", out=Ref.Part)),
+        Start=Msg(
+            version=F(1, INT),
+            key=F(2, BYTES),
+            interval_ms=F(3, INT),
+            cpu_per_core=F(4, BOOL, optional=MISSING_OK),
+            process_counters=F(5, BOOL, optional=MISSING_OK),
+            process_relations=F(6, BOOL, optional=MISSING_OK),
+            system_io=F(7, BOOL, optional=MISSING_OK),
+        ),
+        Hello=Msg(
+            version=F(1, INT),
+            epoch=F(2, STR),
+            boot=F(3, STR),
+            build=F(4, STR),
+            interval_ms=F(5, INT),
+            platform=F(6, STR),
+        ),
+        Part=Msg(
+            epoch=F(1, STR),
+            seq=F(2, INT),
+            index=F(3, INT),
+            parts=F(4, INT),
+            data=F(5, BYTES),
+        ),
+        Row=Msg(
+            pid=F(1, INT),
+            birth=F(2, INT),
+            **{
+                key: F(
+                    i,
+                    t,
+                    optional=MISSING_OK
+                    if i >= 3 + len(TYPES)
+                    else key in {"cpu", "rss", "shared", "threads"},
+                )
+                for i, (key, t) in enumerate(zip(FIELDS, types), 3)
+            },
+        ),
+        Patch=Msg(
+            pid=F(1, INT),
+            birth=F(2, INT),
+            mask=F(3, INT),
+            **{
+                key: F(i, t, optional=MISSING_OK if i >= 4 + len(TYPES) else True)
+                for i, (key, t) in enumerate(zip(FIELDS, types), 4)
+            },
+        ),
+        Exit=Msg(pid=F(1, INT), birth=F(2, INT)),
+        Network=Msg(
+            netns=F(1, STR),
+            received_bytes=F(2, INT),
+            received_packets=F(3, INT),
+            sent_bytes=F(4, INT),
+            sent_packets=F(5, INT),
+        ),
+        SystemIO=Msg(
+            **{
+                key: F(i, INT, optional=MISSING_OK)
+                for i, key in enumerate(SystemIO.__struct_fields__, 1)
+            }
+        ),
+        Batch=Msg(
+            **(
+                {"system_io": F(14, Ref.SystemIO, optional=MISSING_OK)}
+                if system_io
+                else {}
+            ),
+            epoch=F(1, STR),
+            seq=F(2, INT),
+            base=F(3, INT),
+            clock=F(4, INT),
+            cpu=F(5, FLOAT),
+            total=F(6, INT),
+            available=F(7, INT),
+            wall=F(8, INT),
+            adds=F(9, List(Ref.Row)),
+            changes=F(10, List(Ref.Patch)),
+            exits=F(11, List(Ref.Exit)),
+            **(
+                {"namespaces": F(13, List(Ref.Network), optional=MISSING_OK)}
+                if extended
+                else {}
+            ),
+            **(
+                {"cpu_per_core": F(12, List(FLOAT), optional=MISSING_OK)}
+                if cores
+                else {}
+            ),
+        ),
+    )
+
+
+# Older monitors build a Batch directly from the decoded fields. Only
+# send the new tag when the monitor advertised it in Start.
+SCHEMAS = {
+    (cores, extended, relations, io): _schema(cores, extended, relations, io)
+    for io in (False, True)
+    for cores in (False, True)
+    for extended, relations in ((False, False), (True, False), (True, True))
+}
+SCHEMA = SCHEMAS[True, True, True, True]
 
 
 def _push(out: BinaryIO, name: str, values: dict):
@@ -116,7 +181,19 @@ def _read(source: BinaryIO, name: str):
 
 
 def start(out, key: bytes, interval_ms: int):
-    _push(out, "Start", {"version": VERSION, "key": key, "interval_ms": interval_ms})
+    _push(
+        out,
+        "Start",
+        {
+            "version": VERSION,
+            "key": key,
+            "interval_ms": interval_ms,
+            "cpu_per_core": True,
+            "process_counters": True,
+            "process_relations": True,
+            "system_io": True,
+        },
+    )
 
 
 def read_start(source):
@@ -158,20 +235,41 @@ def read_hello(source, interval_ms):
     return header
 
 
-def send(out, batch, chunk=CHUNK):
+def send(
+    out,
+    batch,
+    chunk=CHUNK,
+    *,
+    cores=True,
+    extended=True,
+    relations=True,
+    system_io=True,
+):
+    relations = extended and relations
+    keys = (
+        FIELDS
+        if relations
+        else FIELDS[: len(TYPES) + (len(EXTRA_TYPES) if extended else 0)]
+    )
     fields = msgspec.structs.asdict(batch)
+    fields["system_io"] = msgspec.structs.asdict(batch.system_io)
+    fields["namespaces"] = [
+        dict(netns=key, **msgspec.structs.asdict(stats))
+        for key, stats in batch.namespaces.items()
+    ]
     fields["adds"] = [msgspec.structs.asdict(r) for r in batch.adds]
     fields["exits"] = [{"pid": p, "birth": b} for p, b in batch.exits]
     fields["changes"] = [
         dict(
             pid=c.pid,
             birth=c.birth,
-            mask=sum(1 << i for i, k in enumerate(FIELDS) if k in c.values),
-            **{k: c.values.get(k) for k in FIELDS},
+            mask=sum(1 << i for i, k in enumerate(keys) if k in c.values),
+            **{k: c.values.get(k) for k in keys},
         )
         for c in batch.changes
+        if not c.values.keys().isdisjoint(keys)
     ]
-    raw = codec.encode(SCHEMA, "Batch", fields)
+    raw = codec.encode(SCHEMAS[cores, extended, relations, system_io], "Batch", fields)
     count = (len(raw) + chunk - 1) // chunk
     if len(raw) > MAX_BATCH or count > MAX_PARTS:
         raise ValueError("snapshot exceeds limit")
@@ -213,6 +311,15 @@ def receive(source) -> Batch:
         fields = codec.decode(SCHEMA, "Batch", bytes(data))
         if (fields["epoch"], fields["seq"]) != expected[:2]:
             raise ValueError
+        fields["system_io"] = SystemIO(**(fields["system_io"] or {}))
+        fields["cpu_per_core"] = tuple(fields["cpu_per_core"] or ())
+        namespaces = {}
+        for entry in fields["namespaces"] or ():
+            key = entry.pop("netns")
+            if key in namespaces:
+                raise ValueError
+            namespaces[key] = NamespaceTraffic(**entry)
+        fields["namespaces"] = namespaces
         fields["adds"] = [Row(**r) for r in fields["adds"]]
         fields["exits"] = [(r["pid"], r["birth"]) for r in fields["exits"]]
         changes = []

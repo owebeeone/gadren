@@ -124,11 +124,13 @@ def test_rotation_both_limits_and_replay(tmp_path):
 
 
 def test_machine_history_overlaps_and_retention(tmp_path):
+    import threading
     import time
 
-    from gadren.history import query
+    from gadren.history import position, query
     from gadren.live import Live
     from gadren.panels import State
+    from gadren.timeline import positions
 
     now = int(time.time())
 
@@ -149,14 +151,67 @@ def test_machine_history_overlaps_and_retention(tmp_path):
         write(two, [-40, -30, 0])
         with Reader(tmp_path, two.name) as reader:
             live = reader.read()
+        indexed, skipped, _ = positions(tmp_path, live.machine.host, threading.Event())
+        assert not skipped
+        ordered = sorted(indexed, reverse=True)
+        assert ordered.pop(0) == position(live)
         current = live
         for offset, rec in [(-10, one), (-30, two), (-30, one), (-40, two), (-50, one)]:
             current, skipped = query(tmp_path, current)
             assert not skipped and not current.live()
             assert (current.received, current.recording) == (now + offset, rec.name)
+            assert ordered.pop(0) == position(current)
+        assert not ordered
         assert query(tmp_path, current) == (None, False)
         closest, _ = query(tmp_path, live, until=now - 31)
         assert closest.received == now - 40
         s = State(Live(tmp_path, two.name), latest=live)
         s.seek(live.version, remote.name)
         assert s.blocked and not s.history
+
+
+def test_graph_windows_use_time_across_recordings(tmp_path):
+    import threading
+    import time
+
+    from gadren.timeline import Timeline
+
+    now = int(time.time())
+
+    def write(offsets):
+        with Recorder(tmp_path, Machine(bucket=300)) as writer:
+            previous = None
+            for seq, offset in enumerate(offsets):
+                current = Snapshot("epoch", seq, seq + 1, seq + 2, 1000, 400 + seq, {})
+                writer.append(difference(previous, current), "boot", now + offset)
+                previous = current
+            return writer.name
+
+    write([-4000, -3600, -601])
+    recording = write([-600, -61, -60, -3, 0])
+    with Reader(tmp_path, recording, charts=True) as reader:
+        latest = reader.read()
+        previous = reader.read(offset=1)
+    done = threading.Event()
+    timeline = Timeline(tmp_path, done.set)
+    try:
+        timeline.observe(latest)
+        assert done.wait(5)
+        done.clear()
+        _, status, progress = timeline.window(latest, 0)
+        assert status and progress == (4, 8)
+        deadline = time.monotonic() + 5
+        while progress:
+            assert done.wait(max(0, deadline - time.monotonic()))
+            done.clear()
+            _, status, progress = timeline.window(latest, 0)
+        for seconds, count in [(60, 3), (600, 5), (3600, 7), (0, 8)]:
+            rows, status, progress = timeline.window(latest, seconds)
+            assert not status
+            assert len(rows) == count
+            assert rows[-1][1][:3] == (6, 1000, 404)
+        rows, status, progress = timeline.window(previous, 60)
+        assert not status
+        assert [point[0] - now for point, _ in rows] == [-61, -60, -3]
+    finally:
+        timeline.close()

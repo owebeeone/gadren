@@ -3,6 +3,10 @@
 Local build 0.1.0, 16 December 2026. [Run instructions](../README.md),
 [requirements](REQUIREMENTS.md) and [design](GadrenDesign.md).
 
+The [process records probe](ProcessRecords.md) supersedes the packed storage
+layout described below. The remainder of this document describes the earlier
+build, including its historical measurements.
+
 ## Delivered behaviour and checks
 
 The installed wheel on Apple silicon, macOS 26.6.2 and CPython 3.12.12

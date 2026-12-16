@@ -58,24 +58,27 @@ def position(view):
     return view.received, view.recording, view.version
 
 
-def query(root, current, *, until=None):
+def query(root, current, *, until=None, history=None, check=lambda: None):
     """Step back one observation, or seek to the end of a local clock second."""
     now = time.time()
     cursor = position(current) if until is None else (until + 1, "", 0)
     runs, unavailable = inventory(root)
     best = None
     for run in sorted(runs, key=lambda r: r.state.received, reverse=True):
+        check()
         if run.machine.host != current.machine.host or not run.state.version:
             continue
         if best and run.state.received < best.received:
             break
         try:
-            with Reader(root, run.name) as reader:
+            with Reader(root, run.name, charts=history is not None) as reader:
                 if until is None and run.name == current.recording:
                     # Within a run the previous pointer is exact and constant cost.
-                    candidate = reader.read(1, at=current.version, now=now)
+                    candidate = reader.read(
+                        1, at=current.version, now=now, history=history, check=check
+                    )
                 else:
-                    candidate = reader.before(cursor, now)
+                    candidate = reader.before(cursor, now, history=history, check=check)
         except READ_ERRORS:
             unavailable = True
             continue

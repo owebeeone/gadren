@@ -4,7 +4,7 @@
 from pyrolyze.api import ComponentRef, pyrolyze, use_memo
 
 from .machines import machines_form
-from .panels import inspector_form, process_form
+from .panels import graph_form, inspector_form, process_form
 from .surface import TaskMount
 
 
@@ -30,3 +30,8 @@ def ProcessInspector(tab):
 @pyrolyze
 def Machines(tab):
     TaskPanel(tab, machines_form)
+
+
+@pyrolyze
+def SystemGraph(tab):
+    TaskPanel(tab, graph_form)

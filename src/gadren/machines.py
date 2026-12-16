@@ -12,8 +12,9 @@ from .feed import Monitor, destination
 from .history import inventory
 from .live import Live
 from .panels import LIST, host_label, when
+from .records import set_changes
 from .remote import check_id
-from .store import Catalog, Machine, encode, sessions
+from .store import MACHINE_FIELDS, Catalog, Machine, sessions
 
 MACHINES = "gadren.tasks.machines"
 # Configuration has its own writer in the same Gyldan catalog. It never edits
@@ -22,8 +23,8 @@ BOOK = "gadren_machines"
 
 
 def _machine(record):
-    data = record["properties"].get("data")
-    return msgspec.msgpack.decode(data, type=Machine) if data else None
+    fields = record["properties"]
+    return Machine(**fields) if fields.get("machine_id") else None
 
 
 def saved(root):
@@ -47,16 +48,22 @@ def save(root, key, previous, machine):
         handle = db.get_handle()
         with handle.transaction():
             if not exists:
-                handle.define_concept("Machine", {"data": "bytes"})
+                handle.define_concept("Machine", MACHINE_FIELDS)
             if key:
                 if _machine(handle.record(key)) != previous:
                     raise ValueError("Connection changed. Refresh and try again.")
                 if machine is None:
-                    handle.remove(key, "data")
+                    for field in handle.record(key)["properties"]:
+                        handle.remove(key, field)
                 else:
-                    handle.set(key, "data", encode(machine))
+                    set_changes(
+                        handle,
+                        key,
+                        msgspec.to_builtins(previous),
+                        msgspec.to_builtins(machine),
+                    )
             else:
-                handle.create_record("Machine", {"data": encode(machine)})
+                handle.create_record("Machine", msgspec.to_builtins(machine))
 
 
 class Sources:

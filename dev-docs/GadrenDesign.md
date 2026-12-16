@@ -221,8 +221,8 @@ clock. Letters denote birth tokens.
 | `Detail(bucket, identity, revision)` | Protected field values, key identifier and observation time. References stay within the bucket. |
 | `Gap(sessionId, start)` | Missing interval, reason and optional recovery boundary. Carry an overlapping gap into the retained range. |
 
-Start with logical buckets in a named Gyldan Shared handle so a sample, its
-state changes and its cursor can commit in one transaction. Use one writer at
+Use one overlay handle per bucket, directly under main. Commit a sample and its state changes
+in the child, then publish its exact child version in the main directory. Use one writer at
 a time per unit. Independent units may write concurrently. Retry busy
 transactions within bounds. For uncertain commits, reopen and reconcile the
 durable cursor and batch identity before retrying. Never apply a patch twice.
@@ -275,11 +275,38 @@ unsatisfied policy and pause recording with a visible gap rather than deleting
 the live baseline and continuing its deltas. Never delete database files
 behind Gyldan.
 
-**Proposed physical layout.** Validate sibling copy-on-write handles from
-a schema-only parent. Each bucket starts independently. Prove child reopen,
-live reads and crash-safe rotation before switching from logical buckets.
-Prepare and commit a child baseline before publishing its locator. Readers
-follow only published generations. Reconcile incomplete rotations on restart.
+**Required physical layout.** Commit all concepts, including folder support,
+and the Machine, Session and History records on main before creating the first
+bucket. Each bucket overlays main directly. It sees current directory changes
+and holds its own sample data. A pinned snapshot retains the parent version
+at the time of capture. In the child, commit Sample, Process and
+ProcessMetrics together. Materialise initial values and boundary exits
+without referencing earlier buckets. A new bucket has new record identities.
+Use the source boot, PID and birth token for continuity.
+
+Publish a named Bucket folder entry with the handle ID and the exact Session
+cursor on main. The live query observes Session and Folder together because
+the current provider can enumerate descendants but cannot subscribe to a
+child by UUID. The main commit number orders the timeline. A reader resolves
+a published cursor to a child and local change number, checking present-day
+folder membership before historical reads. A lost response is reconciled
+against the child commit token and main cursor. An unpublished child remains
+invisible to Gadren after interruption. A restarted monitor creates a new
+session. Orphan reclamation remains pending.
+
+At rotation, withdraw expired entries in the same main transaction that
+publishes the replacement. Release stale child references after delivery.
+Existing immutable snapshots remain valid. The root retains session and
+directory history even when bucket payloads can eventually be freed.
+
+**Proposed Gyldan retirement protocol.** Persist a retiring state and reject
+new opens or pins atomically with that transition. Account for direct
+clients, cursors, snapshots, shared ancestors and other processes. A client
+may hold multiple buckets. Notify watchers to release each retired handle
+independently. Drain references, including crashed owners through a verified
+liveness mechanism, before unlinking any handle storage. A retry after a
+crash must converge on the same retired state. Never infer safety from a
+timeout or from the disappearance of a folder entry.
 No cross-handle atomic commit is assumed. Gyldan Shared SHR-72 retains
 journal history. Closing a handle establishes no reclamation guarantee.
 Safe retirement after readers release is an assumption to validate with

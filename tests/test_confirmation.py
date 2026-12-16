@@ -32,7 +32,7 @@ def exercise(backend, root):
 
     calls = []
     panels.act = lambda view, pid, birth, **kw: calls.append((pid, birth, kw))
-    row = Row(40001, 999, "Synthetic worker")
+    row = Row(40001, 999, "Synthetic worker", cpu=133, rss=3 * 2**20)
     sample = Snapshot("test", 0, 1, 0, 1024, 512, {row.pid: row})
     if backend == "qt6":
         from PySide6.QtCore import QTimer
@@ -88,6 +88,12 @@ def exercise(backend, root):
             )
             tab = page.mount.tab
             assert tab.title == row.name and tab.tool.label == "Process Inspector"
+            for key, expected in (("process-cpu", "133%"), ("process-rss", "3.0 MiB")):
+                widget = page.controls[key]
+                area = (
+                    widget.hover_filter.area if backend == "qt6" else widget.plot_area
+                )
+                assert area.hover(area.right, area.top).startswith(expected + "  ·  ")
             assert not desk.errors
             buttons = {key: page.controls[key] for key in ("grace", "force")}
             for key, label in (("grace", "Request exit"), ("force", "Force terminate")):

@@ -5,7 +5,8 @@ import threading
 import time
 from contextlib import aclosing
 
-from .store import Reader
+from .store import Reader, View
+from .timeline import Timeline
 
 
 class Live:
@@ -15,6 +16,7 @@ class Live:
         self.lock = threading.Lock()
         self.callbacks = set()
         self.latest = None
+        self.timeline = Timeline(root, self._refresh)
         self.thread = None
         self.loop = None
         self.task = None
@@ -40,6 +42,13 @@ class Live:
             thread.join(timeout=3)
         with self.lock:
             self.latest = None
+            self.timeline.close()
+
+    def _refresh(self):
+        with self.lock:
+            if self.latest is not None:
+                for callback in self.callbacks:
+                    callback(self.latest)
 
     def _worker(self):
         try:
@@ -49,6 +58,8 @@ class Live:
 
     def _post(self, view):
         with self.lock:
+            if self.callbacks and isinstance(view, View) and view.sample:
+                self.timeline.observe(view)
             self.latest = view
             for callback in self.callbacks:
                 callback(view)
@@ -61,7 +72,7 @@ class Live:
             self.task = asyncio.current_task()
         while True:
             try:
-                with Reader(self.root, self.name) as reader:
+                with Reader(self.root, self.name, charts=True) as reader:
                     async with aclosing(reader.watch()) as stream:
                         pending = asyncio.create_task(anext(stream))
                         live = False

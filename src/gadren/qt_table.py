@@ -2,9 +2,10 @@
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor, QFontMetrics
-from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableView
+from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QScrollBar, QTableView
 
 from .appearance import button_style, label_style, mix
+from .columns import SCROLL, TEXT
 
 BAR_WIDTH = 10
 
@@ -31,7 +32,13 @@ class Rows(QAbstractTableModel):
         )
 
     def columnCount(self, parent=None):
-        return 0 if (parent is not None and parent.isValid()) else 4
+        return (
+            0
+            if (parent is not None and parent.isValid())
+            else len(self.snapshot.fields)
+            if self.snapshot
+            else 4
+        )
 
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid():
@@ -44,11 +51,18 @@ class Rows(QAbstractTableModel):
             return self.snapshot.text(index.row(), index.column())
         if role == Qt.TextAlignmentRole:
             return Qt.AlignVCenter | (
-                Qt.AlignLeft if index.column() == 1 else Qt.AlignRight
+                Qt.AlignLeft
+                if self.snapshot.fields[index.column()] in TEXT
+                else Qt.AlignRight
             )
         return None
 
     def update_rows(self, snapshot):
+        if (len(snapshot.fields) if snapshot else 4) != self.columnCount():
+            self.beginResetModel()
+            self.snapshot = snapshot
+            self.endResetModel()
+            return
         old = self.rowCount()
         new = len(snapshot.rows) if snapshot else 0
         if new > old:
@@ -62,12 +76,14 @@ class Rows(QAbstractTableModel):
             self.endRemoveRows()
         if min(old, new):
             self.dataChanged.emit(
-                self.index(0, 0), self.index(min(old, new) - 1, 3), [Qt.DisplayRole]
+                self.index(0, 0),
+                self.index(min(old, new) - 1, self.columnCount() - 1),
+                [],
             )
 
 
 class ProcessTable(QTableView):
-    def __init__(self, parent, open_link):
+    def __init__(self, parent, open_link, scroll_fields):
         super().__init__(parent)
         self.open_link = open_link
         self.setAccessibleName("Processes")
@@ -83,7 +99,10 @@ class ProcessTable(QTableView):
         self.verticalHeader().hide()
         self.horizontalHeader().hide()
         self.horizontalHeader().setSectionResizeMode(QHeaderView.Fixed)
-        self.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.horizontalHeader().setMinimumSectionSize(1)
+        self.hbar = QScrollBar(Qt.Horizontal, parent)
+        self.hbar.setAccessibleName("Process metric columns")
+        self.hbar.valueChanged.connect(scroll_fields)
         self._style = None
         self._pressed = None
         self.pressed.connect(self._remember)
@@ -97,13 +116,16 @@ class ProcessTable(QTableView):
             colors = button_style(theme, item)
             align = (
                 "right"
-                if item.id in ("sort-pid", "sort-cpu", "sort-rss")
+                if item.row == "sort" and item.id[5:] not in TEXT
                 else "left"
                 if item.kind == "card"
                 else "center"
             )
             inset = 7
-            if item.id == "sort-rss":
+            if (
+                item.row == "sort"
+                and item.id[5:] == surface.items["results"].value.fields[-1]
+            ):
                 inset += BAR_WIDTH
                 surface.scroll.verticalScrollBar().setStyleSheet(scrollbar_style(theme))
             control.setStyleSheet(
@@ -155,6 +177,16 @@ class ProcessTable(QTableView):
     def open_row(self, index):
         self.open_link(self.data.link(index))
 
+    def wheelEvent(self, event):
+        delta = event.angleDelta()
+        if delta.x() or event.modifiers() & Qt.ShiftModifier:
+            motion = delta.x() or delta.y()
+            if motion:
+                self.hbar.setValue(self.hbar.value() + (1 if motion < 0 else -1))
+                event.accept()
+                return
+        super().wheelEvent(event)
+
     def keyPressEvent(self, event):
         if (
             event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space)
@@ -167,6 +199,7 @@ class ProcessTable(QTableView):
 
     def clear_rows(self):
         self.hide()
+        self.hbar.hide()
         self._pressed = None
         self.model().update_rows(None)
 
@@ -178,16 +211,47 @@ class ProcessTable(QTableView):
         bottom = offset > 0 and offset == bar.maximum()
         first = columns[0]
         last = columns[-1]
-        self.setGeometry(first[0], top, last[0] + last[2] - first[0], height)
-        style = (columns, top, height, font, theme)
+        width = last[0] + last[2] - first[0]
+        count = len(data.fields) - 2
+        self.hbar.blockSignals(True)
+        self.hbar.setRange(0, len(SCROLL) - count)
+        self.hbar.setPageStep(count)
+        self.hbar.setValue(data.start)
+        self.hbar.blockSignals(False)
+        self.hbar.setVisible(count < len(SCROLL))
+        if count < len(SCROLL):
+            height -= BAR_WIDTH
+            self.hbar.setGeometry(first[0], top + height, width - BAR_WIDTH, BAR_WIDTH)
+        self.setGeometry(first[0], top, width, height)
+        style = (columns, top, height, font, theme, data.fields)
+        if (
+            previous is None
+            or previous.view is not data.view
+            or reset
+            or previous.fields != data.fields
+        ):
+            self.model().update_rows(data)
         if self._style != style:
             self._style = style
             self.model().inks = tuple(
-                QColor(c) for c in (theme.muted, theme.text, theme.number, theme.number)
+                QColor(
+                    theme.muted
+                    if field == "pid"
+                    else theme.text
+                    if field in TEXT
+                    else theme.number
+                )
+                for field in data.fields
             )
             stripe = mix(theme.window, theme.panel, 0.47)
             selected = mix(theme.window, theme.link, 0.20)
             bar.setStyleSheet(scrollbar_style(theme))
+            self.hbar.setStyleSheet(
+                scrollbar_style(theme)
+                .replace("vertical", "horizontal")
+                .replace("width:10px", "height:10px")
+                .replace("min-height:24px", "min-width:24px")
+            )
             self.setStyleSheet(
                 f"QTableView {{border:none;background:{theme.window};color:{theme.text};"
                 f"alternate-background-color:{stripe};font-size:{font}px;"
@@ -196,11 +260,21 @@ class ProcessTable(QTableView):
                 f"QTableView::item:hover {{background:{mix(theme.window, theme.link, 0.10)};}}"
             )
             self.verticalHeader().setDefaultSectionSize(first[3])
-            self.setColumnWidth(0, first[2])
-            self.setColumnWidth(1, columns[2][0] - first[0] - first[2])
-            self.setColumnWidth(2, columns[2][2])
-        if previous is None or previous.view is not data.view or reset:
-            self.model().update_rows(data)
+            gap = columns[1][0] - first[0] - first[2]
+            for i, box in enumerate(columns):
+                self.setColumnWidth(
+                    i,
+                    box[2]
+                    + (
+                        0
+                        if not i
+                        else -BAR_WIDTH
+                        if i == len(columns) - 1
+                        else 2 * gap
+                        if i == 1
+                        else gap
+                    ),
+                )
         self.show()
         self.updateGeometries()
         if reset:
