@@ -260,73 +260,13 @@ def plot(
     return image
 
 
-def _step_image(item: Item, diameter: int, theme: Theme) -> Image.Image:
-    n = diameter * 2
-    image = Image.new("RGB", (n, n), theme.window)
-    draw = ImageDraw.Draw(image)
-    ink = theme.link if item.enabled else theme.muted
-    draw.ellipse(
-        (1, 1, n - 2, n - 2),
-        fill=mix(theme.window, ink, 0.16 if item.enabled else 0.04),
-        outline=mix(theme.window, ink, 0.50 if item.enabled else 0.20),
-        width=2,
-    )
-    c = diameter
-    d = round(n * 0.09) * (1 if item.id == "step-back" else -1)
-    draw.line(
-        [(c + d, c - abs(d) * 2), (c - d, c), (c + d, c + abs(d) * 2)],
-        fill=ink,
-        width=max(3, n // 12),
-        joint="curve",
-    )
-    return image
-
-
 def put_chart(surface: Surface, item: Item, box: Box) -> None:
+    from .qt_chart import put_plot
+
     x, y, w, h = box
-    theme = surface.t
     detail = item.id == "detail-plot"
-    series = item.value
-    if item.kind == "chart":
-        assert isinstance(series, Series)
-        if not detail:
-            y -= round(11 * surface.a.zoom)
-            h += round(12 * surface.a.zoom)
-        size = round(
-            (24 if detail else 19) * surface.a.zoom * surface.a.font_scale / 10
-        )
-        from .qt_chart import put_plot
-
-        put_plot(surface, item, (x, y, w, h), max(16, size), detail)
-        return
-    image = _step_image(item, w, theme)
-    c = surface.controls.get(item.id)
-    key = item.id
-    from PySide6.QtCore import QSize, Qt
-    from PySide6.QtGui import QIcon, QImage, QPixmap
-    from PySide6.QtWidgets import QPushButton
-
-    # Charts are native widgets above. Only the round step buttons use icons.
-    if c is None:
-        c = QPushButton(surface.body)
-        c.clicked.connect(lambda: surface.invoke(key))
-        c.setCursor(Qt.CursorShape.PointingHandCursor)
-        c.show()
-    assert isinstance(c, QPushButton)
-    pixmap = QPixmap.fromImage(
-        QImage(image.tobytes(), w * 2, h * 2, w * 6, QImage.Format.Format_RGB888)
-    )
-    pixmap.setDevicePixelRatio(2)
-    icon = QIcon(pixmap)
-    icon.addPixmap(pixmap, QIcon.Mode.Disabled)
-    c.setEnabled(item.enabled)
-    c.setIconSize(QSize(w, h))
-    c.setIcon(icon)
-    c.setStyleSheet(
-        f"QPushButton {{padding:0;border:0;background:transparent;border-radius:{w // 2}px}}"
-        f"QPushButton:hover,QPushButton:focus {{border:1px solid {theme.link}}}"
-    )
-    c.setGeometry(x, y, w, h)
-    c.setAccessibleName(surface.accessible(item))
-    c.setToolTip(surface.accessible(item))
-    surface.controls[key] = c
+    if not detail:
+        y -= round(11 * surface.a.zoom)
+        h += round(12 * surface.a.zoom)
+    size = round((24 if detail else 19) * surface.a.zoom * surface.a.font_scale / 10)
+    put_plot(surface, item, (x, y, w, h), max(16, size), detail)

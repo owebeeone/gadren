@@ -13,7 +13,6 @@ from .columns import sizes, window
 from .dialogs import confirm_exit
 from .process_list import ProcessRows
 from .qt_table import ProcessTable
-from .slider import put_slider
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -58,10 +57,6 @@ class TaskMount(Mount):
     def accessible(self, item: Item) -> str:
         if item.id == "menu":
             return "Graph time window · " + item.label
-        if item.id == "step-back":
-            return "One sample earlier"
-        if item.id == "step-forward":
-            return "One sample later"
         return super().accessible(item)
 
     def invoke(self, item: Item, *args: Any) -> None:
@@ -172,36 +167,6 @@ class TaskSurface(QtSurface):
         elif self._extra:
             x, y, w, h = box
             box = (x, y + self._extra, w, h)
-        if item.row == "timeline":
-            x, y, w, h = box
-            if item.id == "step-back":
-                # Bound the arrow buttons even on a very wide screen.
-                self._arrow = min(h, max(18, round(22 * self.a.zoom)))
-                self._left = x
-                self._button_gap = max(3, round(8 * self.a.zoom))
-                box = (x, y + (h - self._arrow) // 2, self._arrow, self._arrow)
-            elif item.id == "timeline":
-                pad = round(14 * self.a.zoom)
-                width = max(1, self.width() - 2 * pad - 3 * self._button_gap)
-                self._note = min(round(150 * self.a.zoom), max(80, width // 4))
-                self._bar = max(1, width - self._note - 2 * self._arrow)
-                box = (
-                    self._left + self._arrow + self._button_gap,
-                    y,
-                    self._bar,
-                    h,
-                )
-            elif item.id == "step-forward":
-                x = self._left + self._arrow + self._bar + 2 * self._button_gap
-                box = (x, y + (h - self._arrow) // 2, self._arrow, self._arrow)
-            else:
-                box = (
-                    self.width() - round(14 * self.a.zoom) - self._note,
-                    y,
-                    self._note,
-                    h,
-                )
-                size = min(size, max(9, self._note // 9))
         if item.row == "metric" and "metrics" in self.items:
             x, y, w, h = box
             gap = self._gap
@@ -252,18 +217,15 @@ class TaskSurface(QtSurface):
                 h = max(h, minimum)
             self._plot_bottom = y + h + 8
             box = (x, y, w, h)
-        if item.kind == "chart" or item.id in ("step-back", "step-forward"):
+        if item.kind == "chart":
             key = (box, item.value, item.enabled)
             if item.id not in self.controls or self._cells.get(item.id) != key:
                 put_chart(self, item, box)
                 self._cells[item.id] = key
             return
-        if item.kind == "slider":
-            put_slider(self, item, box)
-            return
         if item.row in {"keys", "stats", "sort", "find"}:
             size = min(size, self._column_size)
-        if item.row in {"time", "action"} or item.id in {
+        if item.row == "action" or item.id in {
             "usage",
             "memory",
             "gpu",

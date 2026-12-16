@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
     from gryth_pyrolyze.appearance import Appearance, Theme
     from pyrolyze.desktop import PanelItem as Item
+    from PySide6.QtWidgets import QSlider, QWidget
 
     from gadren._types import Box
     from gadren.model import Snapshot
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 
         def width(self) -> int: ...
 
+        widget: QWidget
         mount: TaskMount
         table: Any
         controls: dict[str, Any]
@@ -50,7 +52,8 @@ def exercise(root: Path) -> None:
     from gadren.chart import Series
     from gadren.desktop import mounted
     from gadren.model import Row, Snapshot, SystemIO, difference
-    from gadren.store import Machine, Recorder
+    from gadren.panel_state import _state
+    from gadren.store import Machine, Recorder, View
 
     def plotted(panel: PanelSurface, key: str) -> Series:
         value = panel.items[key].value
@@ -60,7 +63,15 @@ def exercise(root: Path) -> None:
     from PySide6.QtCore import QPoint, Qt, QTimer
     from PySide6.QtGui import QWheelEvent
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QMenu
+    from PySide6.QtWidgets import (
+        QApplication,
+        QLabel,
+        QMenu,
+        QPushButton,
+        QSlider,
+        QStyle,
+        QStyleOptionSlider,
+    )
 
     def sample(seq: int, count: int) -> Snapshot:
         rows = {
@@ -148,6 +159,13 @@ def exercise(root: Path) -> None:
                     if v.kind == "page" and "sort-name" in v.items
                 ]
 
+            def history(pane: PanelSurface) -> QSlider:
+                parent = pane.widget.parentWidget()
+                assert parent is not None
+                control = parent.findChild(QSlider, "timeline")
+                assert control is not None and "timeline" not in pane.controls
+                return control
+
             def check_bar(page: PanelSurface) -> None:
                 table = page.table
                 bar = table.verticalScrollBar()
@@ -194,8 +212,10 @@ def exercise(root: Path) -> None:
             wait_for(lambda: table_size()[0] > initial[0])
             change(zoom=1.2)
             wait_for(lambda: table_size()[1] > initial[1])
+            before = history(page).minimumHeight()
             change(zoom=1.5, font_scale=15)
             wait_for(lambda: all(v.a.zoom == 1.5 for v in pages()))
+            wait_for(lambda: history(page).minimumHeight() > before)
             assert initial[0] <= table_size()[0] < 29
             change(zoom=1.0, font_scale=10)
             wait_for(lambda: table_size() == initial)
@@ -209,6 +229,7 @@ def exercise(root: Path) -> None:
             pump()
             for v in pages():
                 t = v.table
+                assert v.t.link in history(v).styleSheet()
                 assert t.isVisible()
                 assert (
                     t.columnViewportPosition(t.model().columnCount() - 1)
@@ -342,27 +363,35 @@ def exercise(root: Path) -> None:
             tab = list(desk.sessions.values())[-1]
             assert tab.params["pid"] == 1001 and tab.params["birth"] == 11001
             desk.close(tab.id)
-            wait_for(lambda: len(pages()) == 1 and "timeline" in pages()[0].controls)
+            wait_for(lambda: len(pages()) == 1)
             page = pages()[0]
-            slider = page.controls["timeline"]
+
+            slider = history(page)
+            row = slider.parentWidget()
+            assert row is not None and row.height() == row.sizeHint().height()
+            previous = row.findChild(QPushButton, "step-back")
+            following = row.findChild(QPushButton, "step-forward")
+            distance = row.findChild(QLabel, "distance")
+            assert previous and following and distance
 
             def move(back: int) -> None:
                 QTest.keyClick(slider, Qt.Key.Key_Left if back else Qt.Key.Key_End)
 
-            wait_for(lambda: page.items["timeline"].value == (2, 0))
-            assert page.items["step-back"].label == "‹"
-            assert page.items["step-forward"].label == "›"
-            assert not page.items["step-forward"].enabled
+            wait_for(lambda: slider.minimum() == -2 and slider.value() == 0)
+            assert previous.text() == "‹" and following.text() == "›"
+            assert not following.isEnabled() and previous.isEnabled()
+            assert slider.maximum() == 0 and distance.text() == "Current"
+            assert slider.isVisible() and slider.width() > 100
             assert (
                 len(plotted(page, "cpu-chart").values)
                 == len(plotted(page, "mem-chart").values)
                 == 3
             )
             assert plotted(page, "mem-chart").values[-1] == 55
-            page.invoke("step-back")
+            QTest.mouseClick(previous, Qt.MouseButton.LeftButton)
             wait_for(lambda: page.table.data.view.sample.seq == 1)
             assert len(plotted(page, "cpu-chart").values) == 2
-            page.invoke("step-forward")
+            QTest.mouseClick(following, Qt.MouseButton.LeftButton)
             wait_for(lambda: page.table.data.view.sample.seq == 2)
             move(1)
             wait_for(lambda: page.table.data.view.sample.seq == 1)
@@ -405,7 +434,7 @@ def exercise(root: Path) -> None:
             assert "13%" in draw.hover_filter.tip.text()
             QTest.mouseClick(draw, Qt.MouseButton.LeftButton, pos=point)
             wait_for(lambda: page.table.data.view.sample.seq == 0)
-            assert len(desk.sessions) == tabs and page.items["timeline"].value == (2, 2)
+            assert len(desk.sessions) == tabs and history(page).value() == -2
             assert not desk.errors
             desk.close(graph.id)
             wait_for(lambda: len(desk.sessions) == 1)
@@ -465,7 +494,7 @@ def exercise(root: Path) -> None:
                 y = round((area.top + area.bottom) / 2)
                 QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
                 wait_for(lambda: origin.table.data.view.sample.seq == seq)
-                assert origin.items["timeline"].value == (2, 2 - seq)
+                assert history(origin).value() == seq - 2
                 assert page.table.data.view.sample.seq == 2
                 assert len(desk.sessions) == 3 and not desk.errors
 
@@ -555,6 +584,56 @@ def exercise(root: Path) -> None:
             machine = dict(plotted(system, "detail-plot").lines)
             assert machine["disk_read_bytes"].values == (None, 5000, 5000)
             assert machine["network_bytes_sent"].values == (None, 100, 100)
+
+            # A live tick during a drag must preserve both the thumb and its
+            # reference sample. On release the distance catches up to live.
+            slider = history(system)
+            state = _state(system.mount.tab)
+            wait_for(lambda: slider.minimum() == -2 and slider.value() == 0)
+            track_width = slider.width()
+            option = QStyleOptionSlider()
+            slider.initStyleOption(option)
+            handle = slider.style().subControlRect(
+                QStyle.ComplexControl.CC_Slider,
+                option,
+                QStyle.SubControl.SC_SliderHandle,
+                slider,
+            )
+            QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=handle.center())
+            wait_for(slider.isSliderDown)
+            QTest.mouseMove(slider, slider.rect().center())
+            wait_for(
+                lambda: (
+                    state.history
+                    and state.history.sample
+                    and state.history.sample.seq == 1
+                )
+            )
+            fourth = sample(3, 951)
+            fourth.rows[1001] = third.rows[1001]
+            writer.append(difference(third, fourth), "boot")
+            wait_for(
+                lambda: (
+                    isinstance(state.latest, View)
+                    and state.latest.sample
+                    and state.latest.sample.seq == 3
+                )
+            )
+            pump()
+            assert history(system) is slider and slider.width() == track_width
+            assert (slider.minimum(), slider.value()) == (-2, -1), (
+                slider.minimum(),
+                slider.value(),
+            )
+            QTest.mouseRelease(
+                slider, Qt.MouseButton.LeftButton, pos=slider.rect().center()
+            )
+            wait_for(lambda: slider.minimum() == -3 and slider.value() == -2)
+            assert (
+                state.history and state.history.sample and state.history.sample.seq == 1
+            )
+            QTest.keyClick(slider, Qt.Key.Key_End)
+            wait_for(lambda: slider.value() == 0 and state.history is None)
             assert not desk.errors
 
 

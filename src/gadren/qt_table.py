@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
-from PySide6.QtGui import QColor, QFontMetrics
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -193,18 +193,6 @@ class ProcessTable(QTableView):
                 assert isinstance(control, QLabel)
                 control.setAlignment(
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
-                )
-            if item.row == "time":
-                assert isinstance(control, QLabel)
-                text = item.label
-                metrics = QFontMetrics(control.font())
-                if item.id == "stamp" and metrics.horizontalAdvance(text) > box[2] - 6:
-                    text = text.split()[-1]
-                control.setToolTip(item.label)
-                control.setText(
-                    metrics.elidedText(
-                        text, Qt.TextElideMode.ElideRight, max(1, box[2] - 6)
-                    )
                 )
 
     @property

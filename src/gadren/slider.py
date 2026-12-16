@@ -1,45 +1,167 @@
-"""Qt history slider. Negative positions count observations behind live."""
+# fmt: off
+#@pyrolyze
+# fmt: on
+"""The shared history header. Negative slider values count samples behind live."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
-from PySide6.QtCore import QSignalBlocker, Qt
-from PySide6.QtWidgets import QSlider
+from grip_pyrolyze import use_grip
+from pyrolyze.api import pyrolyze, use_state
+from pyrolyze.motion import Motion
+from pyrolyze_qt6.generated_library import PySide6UiLibrary as Q
+from PySide6.QtCore import QMargins, Qt
+from PySide6.QtWidgets import QSizePolicy
+
+from .appearance import label_style, mix
 
 if TYPE_CHECKING:
+    from gryth_pyrolyze.appearance import Appearance, Theme
     from pyrolyze.desktop import PanelItem as Item
 
-    from ._types import Box
-    from ._ui_types import Surface
+    from .surface import TaskMount
 
 
-def put_slider(surface: Surface, item: Item, box: Box) -> None:
-    key = item.id
-    count, back = cast(tuple[int, int], item.value)
-    slider = surface.controls.get(key)
-    theme = surface.t
+def _slider_style(theme: Theme, zoom: float) -> str:
+    radius = max(6, round(7 * zoom))
+    return (
+        f"QSlider::groove:horizontal {{height:4px;background:{theme.border};border-radius:2px;}}"
+        f"QSlider::sub-page:horizontal {{background:{theme.link};border-radius:2px;}}"
+        f"QSlider::handle:horizontal {{width:{radius * 2}px;margin:{2 - radius}px 0;"
+        f"background:{theme.link};border-radius:{radius}px;}}"
+        f"QSlider::handle:horizontal:hover {{background:{theme.accent};}}"
+    )
 
-    if slider is None:
-        slider = QSlider(Qt.Orientation.Horizontal, surface.body)
-        slider.setAccessibleName(item.label)
-        slider.valueChanged.connect(lambda value: surface.invoke(key, -value))
-        surface.controls[key] = slider
-        slider.show()
-    assert isinstance(slider, QSlider)
-    with QSignalBlocker(slider):
-        if not slider.isSliderDown():
-            slider.setRange(-count, 0)
-            slider.setValue(-back)
-        slider.setEnabled(item.enabled)
-        slider.setGeometry(*box)
-        radius = max(6, round(7 * surface.a.zoom))
-        style = (
-            f"QSlider::groove:horizontal {{height:4px;background:{theme.border};border-radius:2px;}}"
-            f"QSlider::sub-page:horizontal {{background:{theme.link};border-radius:2px;}}"
-            f"QSlider::handle:horizontal {{width:{radius * 2}px;margin:{2 - radius}px 0;"
-            f"background:{theme.link};border-radius:{radius}px;}}"
-            f"QSlider::handle:horizontal:hover {{background:{theme.accent};}}"
+
+def _step_style(theme: Theme, diameter: int) -> str:
+    return (
+        f"QPushButton {{color:{theme.link};background:{mix(theme.window, theme.link, 0.16)};"
+        f"border:1px solid {mix(theme.window, theme.link, 0.50)};border-radius:{diameter // 2}px;"
+        f"padding:0;font-size:{round(diameter * 0.84)}px;font-weight:600;}}"
+        f"QPushButton:hover,QPushButton:focus {{border-color:{theme.link};}}"
+        f"QPushButton:disabled {{color:{theme.muted};border-color:{theme.border};"
+        f"background:{mix(theme.window, theme.muted, 0.04)};}}"
+    )
+
+
+@pyrolyze
+def StepButton(
+    owner: TaskMount, item: Item, label: str, diameter: int, style: str
+) -> None:
+    Q.CQPushButton(
+        item.label,
+        objectName=item.id,
+        enabled=item.enabled,
+        minimumWidth=diameter,
+        maximumWidth=diameter,
+        minimumHeight=diameter,
+        maximumHeight=diameter,
+        accessibleName=label,
+        toolTip=label,
+        styleSheet=style,
+        on_clicked=lambda *_: owner.invoke(item),
+    )
+
+
+@pyrolyze
+def HistoryRow(
+    owner: TaskMount,
+    earlier: Item,
+    slider: Item,
+    later: Item,
+    distance: Item,
+    appearance: Appearance,
+) -> None:
+    # A live tick must not move the scale or change the reference sample
+    # under the pointer halfway through a drag.
+    drag, set_drag = use_state(cast("tuple[Item, int] | None", None))
+    active = drag[0] if drag else slider
+    count, back = cast(tuple[int, int], active.value)
+    position = drag[1] if drag else -back
+    theme = appearance.palette
+    z = appearance.zoom
+    diameter = 2 * max(9, round(11 * z))
+    font = max(9, round(1.3 * z * appearance.font_scale))
+    step_style = _step_style(theme, diameter)
+    # Pyrolyze compiles these layout blocks. The generated stubs return None.
+    with Q.CQHBoxLayout(  # type: ignore[attr-defined]
+        motion=Motion.OFF,
+        spacing=max(3, round(8 * z)),
+        contentsMargins=QMargins(0, 0, 0, 0),
+    ):
+        StepButton(owner, earlier, "One sample earlier", diameter, step_style)
+        Q.CQSlider(
+            Qt.Orientation.Horizontal,
+            objectName=slider.id,
+            accessibleName=slider.label,
+            minimumHeight=diameter,
+            minimum=-count,
+            maximum=0,
+            value=position,
+            enabled=active.enabled,
+            styleSheet=_slider_style(theme, z),
+            on_sliderPressed=lambda: set_drag((slider, -back)),
+            on_sliderMoved=lambda value: set_drag((active, value)),
+            on_sliderReleased=lambda: set_drag(None),
+            on_valueChanged=lambda value: owner.invoke(active, -value),
         )
-        if slider.styleSheet() != style:
-            slider.setStyleSheet(style)
+        StepButton(owner, later, "One sample later", diameter, step_style)
+        Q.CQLabel(
+            distance.label,
+            objectName="distance",
+            # Keep the track the same length as the label changes during a drag.
+            minimumWidth=round(7.5 * font),
+            maximumWidth=round(7.5 * font),
+            textFormat=Qt.TextFormat.PlainText,
+            toolTip=distance.label,
+            styleSheet=f"color:{theme.text};font-size:{font}px;",
+        )
+
+
+@pyrolyze
+def HistoryLabel(item: Item, theme: Theme, font: int) -> None:
+    ink, size, weight = label_style(theme, item, font)
+    Q.CQLabel(
+        item.label,
+        objectName=item.id,
+        toolTip=item.label,
+        textFormat=Qt.TextFormat.PlainText,
+        minimumWidth=1,
+        styleSheet=f"color:{ink};font-size:{size}px;font-weight:{weight};",
+    )
+
+
+@pyrolyze
+def HistoryHeader(owner: TaskMount, items: dict[str, Item]) -> None:
+    current = use_grip(owner.tab.keys.APPEARANCE)
+    appearance = cast("Appearance", current)
+    theme = appearance.palette
+    z = appearance.zoom
+    pad = round(14 * z)
+    gap = max(3, round(8 * z))
+    font = max(9, round(1.3 * z * appearance.font_scale))
+    with Q.CQWidget(  # type: ignore[attr-defined]  # noqa: SIM117 - one block per Pyrolyze component
+        objectName="history-header",
+        sizePolicy=QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed),
+        styleSheet=f"background:{theme.window};",
+    ):
+        with Q.CQVBoxLayout(  # type: ignore[attr-defined]
+            motion=Motion.OFF, spacing=gap, contentsMargins=QMargins(pad, pad, pad, 0)
+        ):
+            with Q.CQHBoxLayout(  # type: ignore[attr-defined]
+                motion=Motion.OFF, spacing=gap, contentsMargins=QMargins(0, 0, 0, 0)
+            ):
+                HistoryLabel(items["source"], theme, font)
+                HistoryLabel(items["status"], theme, font)
+                if "stamp" in items:
+                    HistoryLabel(items["stamp"], theme, font)
+            if "timeline" in items:
+                HistoryRow(
+                    owner,
+                    items["step-back"],
+                    items["timeline"],
+                    items["step-forward"],
+                    items["loading"] if "loading" in items else items["distance"],
+                    appearance,
+                )
