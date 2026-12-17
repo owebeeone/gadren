@@ -10,8 +10,8 @@ and the CPU acceptance gates are outstanding. See
 
 ## Start here
 
-From this repository, build for CPython 3.12 or later with a C++17 toolchain
-on macOS. The base package runs headless. The desktop uses Qt 6.
+From this repository, build for CPython 3.12 or later with CMake 3.26 or newer.
+Use C++23 on Linux and Windows and C++17 on macOS. The base package runs headless. The desktop uses Qt 6.
 Install the desktop extra to run the viewer.
 
 ```sh
@@ -284,14 +284,38 @@ uv build
 uv pip install '.[desktop,test,typecheck]'
 python -m mypy
 python -m pytest -q
+python tools/measure_stream.py --seconds 30
 python tools/measure.py --seconds 30
 python tools/measure.py --backend qt6 --seconds 30
 python tools/measure_panels.py
 ```
 
+On Windows and Linux, the wheel build generates the native TAUT codec from
+Gadren's protocol schema. Use `uv build --wheel -Ccmake.build-type=Release
+-Cbuild.verbose=true` to inspect the optimisation flags. After the Python
+handshake, a metrics-only SSH collector with all protocol features enabled
+captures and streams batches in C++. The receiver decodes them in Python.
+Protected details and older protocol feature sets use Python for transmission.
+The collector never silently disables encryption to use the faster path.
+
+For the optional native engine test, install GoogleTest and use an environment
+with the build-time TAUT versions from `pyproject.toml`. The fixture replaces
+the OS collector, clock and pipe with deterministic stand-ins.
+
+```sh
+cmake -S . -B build/native-tests -DGADREN_TEST_CAPTURE=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native-tests --config Release --target capture_test
+ctest --test-dir build/native-tests -C Release --output-on-failure
+```
+
 The type check covers the package, tests and benchmark tools. It uses the
 installed Gryth and Gyldan sources and allows missing stubs for
 psutil and TAUT. The checker is an optional development dependency.
+
+The stream benchmark measures the collector subprocess over a local pipe,
+excluding the receiver, SSH and storage. The headless recorder benchmark
+includes protected fixture details and Gyldan writes. Both sample once
+per second after warm-up.
 
 The panel replay isolates viewer work using 12 logical CPUs and 930 synthetic
 processes in an offscreen Qt desktop. It checks that the CPU Cores graph

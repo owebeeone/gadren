@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import msgspec
 import psutil
 
-from .model import NamespaceTraffic, Row, Snapshot, SystemIO
+from .model import Batch, NamespaceTraffic, Row, Snapshot, SystemIO, reduce_batch
 from .protection import protect
 
 if TYPE_CHECKING:
@@ -100,10 +100,56 @@ def _username(uid: int) -> str | None:
         return None
 
 
+def _windows_readings() -> Iterator[RawReading]:
+    from .windows import inspect_target, process_snapshot
+
+    # Bracket the shared snapshot and the individual reads with creation times.
+    # A reused PID must never inherit its predecessor's parent or thread count.
+    births = {}
+    for pid in psutil.pids():
+        try:
+            births[pid] = inspect_target(pid)
+        except psutil.AccessDenied:
+            births[pid] = 0
+        except psutil.NoSuchProcess:
+            continue
+    for pid, (ppid, threads) in process_snapshot().items():
+        birth = births.get(pid)
+        if birth is None:
+            continue  # Started during the sweep. Pick it up next time.
+        try:
+            if not birth:
+                raise psutil.AccessDenied(pid)
+            info = psutil.Process(pid).as_dict(
+                attrs=["name", "cpu_times", "memory_info", "username"]
+            )
+            if inspect_target(pid) != birth:
+                raise psutil.AccessDenied(pid)
+        except psutil.NoSuchProcess:
+            continue
+        except (psutil.AccessDenied, PermissionError):
+            yield (pid, 0, -1, -1, -1, b"Restricted", None)
+            continue
+        cpu = info["cpu_times"]
+        memory = info["memory_info"]
+        yield Reading(
+            pid,
+            birth,
+            round((cpu.user + cpu.system) * 1e9) if cpu else -1,
+            memory.rss if memory else -1,
+            threads,
+            (info["name"] or "Restricted").encode(errors="replace"),
+            username=info["username"],
+            ppid=ppid,
+        )
+
+
 def portable() -> Iterator[RawReading]:
     """psutil's platform extensions provide counters on Linux and Windows."""
-    attrs = ["name", "cpu_times", "memory_info", "num_threads"]
-    attrs.append("username" if sys.platform == "win32" else "uids")
+    if sys.platform == "win32":
+        yield from _windows_readings()
+        return
+    attrs = ["name", "cpu_times", "memory_info", "num_threads", "uids"]
     linux = sys.platform.startswith("linux")
     if not linux:
         attrs.append("ppid")
@@ -249,8 +295,15 @@ class Sampler:
         self.touched: set[int] | None = None
         self.seq = 0
         self.last = 0
-        psutil.cpu_percent()
-        psutil.cpu_percent(percpu=True)
+        self.native: object | None = None
+        self._view: Snapshot | None = None
+        if sys.platform in ("linux", "win32") and adapter is sweep:
+            from . import _capture
+
+            self.native = _capture.create(self.epoch)
+        else:
+            psutil.cpu_percent()
+            psutil.cpu_percent(percpu=True)
 
     def _metadata(self, pid: int, birth: int, prior: Metadata | None) -> Metadata:
         if not self.key or not birth:
@@ -274,7 +327,39 @@ class Sampler:
         except (psutil.Error, OSError, ValueError, UnicodeError):
             return ("denied", b"", None)
 
+    def native_batch(self) -> Batch:
+        from . import _capture, protocol
+
+        batch = protocol.decode_batch(_capture.sample(self.native))
+        self.seq = batch.seq + 1
+        return batch
+
+    def _snapshot(self) -> Snapshot:
+        self._view = reduce_batch(self._view, self.native_batch())
+        if not self.key:
+            return self._view
+        # Keep plaintext and the encryption key out of the native metrics stream.
+        rows = self._view.rows.copy()
+        current = {}
+        for pid, row in rows.items():
+            old = self.previous.get(pid)
+            prior = (
+                old.details
+                if old and (old.birth, old.name) == (row.birth, row.name)
+                else None
+            )
+            details = self._metadata(pid, row.birth, prior)
+            current[pid] = Baseline(row.birth, -1, details, row.name)
+            if details[0] != row.detail:
+                rows[pid] = msgspec.structs.replace(
+                    row, detail=details[0], sealed=details[1]
+                )
+        self.previous = current
+        return msgspec.structs.replace(self._view, rows=rows)
+
     def sample(self, network: NetworkSample | None = None) -> Snapshot:
+        if self.native is not None:
+            return self._snapshot()
         now = time.monotonic_ns()
         wall = time.time_ns()
         native = sys.platform == "darwin" and self.adapter is sweep

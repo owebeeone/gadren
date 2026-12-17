@@ -76,11 +76,14 @@ def _samples(
     period = interval_ms / 1000
     deadline = time.monotonic()
     while not stop.is_set():
-        if previous is not None and time.monotonic() - deadline >= period:
+        if sampler.seq and time.monotonic() - deadline >= period:
             raise TimeoutError("sampling overrun")
-        current = sampler.sample(network() if network else None)
-        yield difference(previous, current, sampler.touched)
-        previous = current
+        if sampler.native is not None and not sampler.key:
+            yield sampler.native_batch()
+        else:
+            current = sampler.sample(network() if network else None)
+            yield difference(previous, current, sampler.touched)
+            previous = current
         deadline += period
         if stop.wait(max(0, deadline - time.monotonic())):
             return
@@ -93,6 +96,18 @@ def serve(source: BinaryIO, out: BinaryIO) -> None:
     protocol.hello(
         out, sampler.epoch, sampler.boot, version("gadren"), interval, sys.platform
     )
+    features = ("cpu_per_core", "process_counters", "process_relations", "system_io")
+    if (
+        sampler.native is not None
+        and not sampler.key
+        and out is getattr(sys.stdout, "buffer", None)
+        and all(start[k] for k in features)
+    ):
+        from . import _capture
+
+        # After negotiation the native collector owns the binary stdout pipe.
+        _capture.stream(sampler.native, interval)
+        return
     for batch in capture(sampler, interval, threading.Event()):
         protocol.send(
             out,

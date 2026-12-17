@@ -1,0 +1,13 @@
+# Canonical Gyldan C++ style; keep copies identical to gyldan-wz/.clang-format.
+# Use clang-format 19.1.5, as pinned in .clang-format-version.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 100
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortBlocksOnASingleLine: Never
+AllowShortFunctionsOnASingleLine: Empty
+SeparateDefinitionBlocks: Always
+MaxEmptyLinesToKeep: 1
+SortIncludes: Never
+SortUsingDeclarations: Never
+BreakStringLiterals: false

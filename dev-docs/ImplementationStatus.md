@@ -1,7 +1,152 @@
 # Gadren implementation and qualification
 
-Local build 0.1.0, 16 December 2026. [Run instructions](../README.md),
+Local build 0.1.0. [Run instructions](../README.md),
 [requirements](REQUIREMENTS.md) and [design](GadrenDesign.md).
+
+## Native streaming · 17 December 2026
+
+Gadren now builds a CPython 3.12 stable ABI extension on Windows and Linux.
+The platform sources are selected by CMake. Both use the same C++23 engine
+for CPU deltas, process lifetime changes and TAUT frames. The wheel builder
+generates the codec and change masks from Gadren's existing schema. The
+[C++ coding rules](CPP_CODING_STANDARDS.md) and
+[environment rules](CPP_ENVIRONMENTS_AND_REPO_LAYOUT_STANDARD.md) are copied
+from Gyldan. The existing macOS C++17 adapter has a separate implementation.
+Migrating that adapter to the C++23 engine remains future work.
+
+For a metrics-only connection advertising every current feature, Python
+negotiates Start and Hello once. The remote sender releases the GIL and
+captures, compares, encodes and writes subsequent samples in C++. The
+receiving monitor still decodes and records in Python. The older handshake
+feature sets and protected-detail path retain Python serialization. This
+preserves the existing metadata encryption and refresh policy.
+
+### Release measurements
+
+These are individual 30-second runs after warm-up, sampling once a second.
+Every percentage refers to one CPU core. The Windows wheel used MSVC
+`/O2 /Ob2 /D NDEBUG` and the Linux wheel used GCC `-O3 -DNDEBUG`.
+
+| Host | Python SSH collector | Native SSH collector | Native local headless recorder |
+| --- | ---: | ---: | ---: |
+| Windows AMD64, ReFS | 6.81% | 1.30% | 4.58% |
+| Raspberry Pi ARM64, XFS | 6.10% | 0.89% | 13.13% |
+
+* The SSH columns cover CPU in the remote collector process. They exclude
+  the SSH processes, receiver, database and viewer. The earlier Python
+  runs included timing hooks. The workloads are live, so process counts
+  and activity vary. The native Windows stream started with 510 processes
+  and the Pi with 246. Each delivered sequences 0–34 to a temporary
+  recording on the Mac without a gap. The harness made Python capture and
+  send fail if invoked after negotiation. A repeatable local pipe probe is
+  available in `tools/measure_stream.py`. In a separate 30-second Windows
+  run with 513 processes, this probe measured 1.87% including the virtual
+  environment launcher and its child. The SSH probes used process CPU
+  time inside the collector itself. Treat both as workload-specific results.
+* The last column uses `tools/measure.py --seconds 30` on each host, including
+  synthetic encrypted details and local Gyldan writes. Windows recorded 510
+  processes and the Pi 246. Both committed through sequence 33 with zero
+  gaps. **Both exceed the G5 headless limit of 1%.** The workloads differ,
+  so subtracting the SSH percentages would not isolate storage cost.
+* In a separate instrumented Windows build, obtaining the process list from
+  the OS took roughly 8–10 ms per warm call. On Linux the collector opens
+  process files relative to a single process directory and reads resident
+  and shared memory from status when available. Earlier Pi runs measured
+  1.21% before those changes and 1.02% before faster field lookup.
+
+### Qualification
+
+The native pipe test checks that the sender and existing receiver interoperate
+without the Python producer loop. The codec test compares full and delta
+batches byte for byte with the reference encoder. The GoogleTest fixture
+exercises process ID reuse, missing counters and multicore CPU with a simulated
+source and clock. The packaged Python suites use Qt offscreen. Skips are
+platform-specific.
+
+| Release wheel | Passed | Skipped |
+| --- | ---: | ---: |
+| Windows AMD64 | 57 | 6 |
+| Linux ARM64 | 62 | 2 |
+| macOS ARM64 | 61 | 3 |
+
+The development Mac passed the native fixture, the syntax check on all
+maintained platform branches, the pinned formatter check on new C++ files
+and static checking of 72 Python files. All 47 package modules matched
+the source in all three wheels.
+
+### Follow-up
+
+Measure the cost of local row reduction, encryption and catalog writes
+separately before proposing changes to dependencies. In the SSH runs the
+Mac receiver spent about 18 ms of thread CPU per Windows delta and 53 ms
+per Pi delta in the recorder append call, compared with about 2 ms in TAUT
+decoding. This indicates where to profile. It does not establish a defect
+in Gyldan. The SSH launcher path limitation below remains relevant for
+deployment. Neither issue prevents running the native collector.
+
+## Earlier Python adapter checks · 17 December 2026
+
+The starting point was Gadren `82e2d2f`. These checks include subsequent
+local changes to the Windows collector, permissions and tests. The Windows
+rerun also includes the ReFS creation policy. Both hosts
+built their own wheels with CMake and installed the desktop and test extras.
+At this point only macOS used a C++ extension. The other platforms used Python adapters.
+
+| Target | Installed wheel tests with Qt offscreen | Platform skips |
+| --- | --- | --- |
+| Windows AMD64 on ReFS | 54 passed | 6 covering POSIX setup, SSH stand-ins and macOS networking |
+| Raspberry Pi ARM64 | 58 passed | 2 covering macOS networking |
+
+All 47 Python source modules on each host matched the respective wheel and
+installation. Static checking passed for 69 files on the development Mac.
+
+* **Windows AMD64** used Python 3.12.14. The original inventory took 14.3 s
+  for 516 processes. A profile of 179 accessible processes spent 2.79 s in
+  `ppid_map` and 2.18 s in `proc_info`. Reading parent IDs and thread counts
+  from one [Tool Help snapshot](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w)
+  reduced four complete inventories of 519 processes to 85–102 ms each.
+  These timings exclude storage, transport and rendering. The initial
+  strict creation attempt on ReFS failed with errno 130. Gadren now passes
+  `directory_durability="allow_best_effort"` to `Catalog.create()` on
+  Windows for both recordings and the saved-machine database. Gyldan
+  still uses strict directory sync on local NTFS. On local ReFS, Gadren
+  logs Gyldan's warning that a crash or power loss may leave the database
+  unreachable. Reopening an existing database needs no durability option.
+  Separate ReFS and NTFS checks each saved and reopened a machine profile
+  and read back four consecutive samples from a stopped recorder. Only
+  the ReFS creations emitted the warning.
+* **Raspberry Pi ARM64** used Debian 13 and XFS. The tested standalone
+  Python 3.12.12 lacked both `os.pidfd_open` and `signal.pidfd_send_signal`.
+  Debian's Python 3.13.5 provided both. Use a build with these APIs for
+  identity-bound local process control. Qt startup overlapped the first
+  inventory and caused an overrun at 500 ms. The desktop test now waits
+  for an actual update within a deadline. A passing test establishes
+  recovery and display of a delta, not gap-free startup.
+* **SSH** used temporary metrics-only catalogs on the Mac. The test harness
+  selected the two installed executables by path and the Windows SSH identity.
+  Each stream delivered six samples at one-second intervals without gaps.
+  All six were read back in reverse order. The Pi reported four logical
+  CPUs and Windows reported 24. With both saved profiles active, closing
+  each test SSH connection caused one recorded gap per host and a fresh
+  epoch after reconnect. The Pi also completed managed installation, five
+  samples and removal using a temporary home and offline package cache.
+  A group-writable umask previously produced receipts and key bindings
+  that failed Gadren's own checks. New files use owner-only permissions.
+
+**Deployment follow-up.** Neither SSH login found `gadren` on its default
+command path. The ordinary preinstalled launcher needs that command in a
+noninteractive SSH session. Verify it before starting a persistent monitor.
+Managed setup is available on POSIX. These tests left the SSH configuration
+and login paths unchanged.
+
+**CPU follow-up.** After the test suites stopped, `tools/measure.py --seconds 30`
+measured the local headless recorder with real process counters and synthetic
+protected details. Windows recorded 507 processes at 12.396% of one core and
+the Pi recorded 243 at 17.819%. Both reached sequence 33 with zero gaps.
+Both exceeded the 1% headless budget. Profile collection and catalog writes
+separately before attributing the cost. The probe excludes SSH transport.
+
+## Earlier local build · 16 December 2026
 
 The [process records probe](ProcessRecords.md) supersedes the packed storage
 layout described below. The remainder of this document describes the earlier

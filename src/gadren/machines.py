@@ -15,6 +15,7 @@ from .feed import Monitor, destination
 from .history import inventory
 from .live import Live
 from .panel_state import LIST, host_label, when
+from .recording_schema import create_database
 from .records import set_changes
 from .remote import check_id
 from .store import MACHINE_FIELDS, Catalog, Machine, sessions
@@ -58,7 +59,7 @@ def save(
     exists = any(d.name == BOOK for d in catalog.databases())
     if key and not exists:
         raise ValueError("Connection no longer available.")
-    with catalog.open(name=BOOK) if exists else catalog.create(BOOK) as db:
+    with catalog.open(name=BOOK) if exists else create_database(catalog, BOOK) as db:
         handle = db.get_handle()
         with handle.transaction():
             if not exists:

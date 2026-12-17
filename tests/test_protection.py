@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import pytest
@@ -28,6 +29,9 @@ def test_encryption_and_lost_key(tmp_path: Path) -> None:
     vault = Vault()
     keys = Keys(tmp_path, vault)
     public = keys.public()
+    if os.name == "posix":
+        for path in (keys.identity, keys.path):
+            assert path.stat().st_mode & 0o077 == 0
     data: ProcessDetails = {"environment": {"PROBE": "GadrenFakeSecret"}}
     blob = protect(public, "boot", 45, 1234, data)
     assert b"GadrenFakeSecret" not in blob

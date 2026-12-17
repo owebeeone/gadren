@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -14,7 +16,7 @@ from .model import Batch, Row, Snapshot, SystemIO
 from .records import ActiveProcess
 
 if TYPE_CHECKING:
-    from gyldan_shared import CoreHandle
+    from gyldan_shared import CoreHandle, NativeDatabaseSession
 
     from ._types import Fields
 
@@ -23,6 +25,15 @@ encode = msgspec.msgpack.encode
 
 def default_store() -> Path:
     return Path.home() / ".gadren" / "records"
+
+
+def create_database(catalog: Catalog, name: str) -> NativeDatabaseSession:
+    # Gyldan checks the actual volume and keeps strict sync on local NTFS.
+    policy = "allow_best_effort" if sys.platform == "win32" else "required"
+    db = catalog.create(name, directory_durability=policy)
+    for warning in db.creation_warnings:
+        logging.getLogger(__name__).warning("%s: %s", name, warning.message)
+    return db
 
 
 MACHINE_FIELDS = {

@@ -10,7 +10,9 @@ from tree_sitter import Language, Parser
 
 def test_braces() -> None:
     parser = Parser(Language(tree_sitter_cpp.language()))
-    for path in Path("native").glob("*.cpp"):
+    for path in Path("native").rglob("*"):
+        if path.suffix not in {".cpp", ".h"}:
+            continue
         source = path.read_bytes()
         # The GIL macros expand to a scope, and PyMODINIT_FUNC is a return type.
         for before, after in (

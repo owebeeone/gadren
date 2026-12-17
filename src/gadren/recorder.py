@@ -26,6 +26,7 @@ from .recording_schema import (
     _resolve,
     _session_values,
     _state,
+    create_database,
     encode,
 )
 from .records import (
@@ -48,7 +49,7 @@ class Recorder(AbstractContextManager["Recorder"]):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.name = f"gadren-{time.time_ns()}-{uuid.uuid4().hex[:8]}"
         self.catalog = Catalog(root)
-        self.db = self.catalog.create(self.name)
+        self.db = create_database(self.catalog, self.name)
         self.h = self.db.get_handle("main")
         self.machine = machine
         self.state = State()

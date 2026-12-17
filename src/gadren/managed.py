@@ -103,7 +103,10 @@ def manage(
     receipt = base / (identity + ".receipt")
     if action == "install":
         folder.mkdir(mode=0o700)
-        with receipt.open("x") as f:
+        # A collaborative umask (0002) must not make this receipt writable
+        # by the group. Both launch and removal validate it with _private.
+        fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
             f.write("incomplete")
         try:
             _install(folder, build, filename, checksum, source or sys.stdin.buffer)

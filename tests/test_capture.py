@@ -23,6 +23,7 @@ def test_live_inventory_without_details() -> None:
         assert own.pgid == os.getpgrp()
     elif sys.platform == "win32":
         assert own.pgid is None
+        assert own.threads is not None and own.threads > 0
     if sys.platform == "darwin":
         assert own.uid == os.geteuid() and own.kind in {"Apple", "Intel"}
         assert own.idle_wakeups is not None

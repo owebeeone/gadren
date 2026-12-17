@@ -19,6 +19,52 @@ kernel.GetProcessTimes.argtypes = [w.HANDLE] + [c.POINTER(w.FILETIME)] * 4
 kernel.CloseHandle.argtypes = [w.HANDLE]
 
 
+class _ProcessEntry(c.Structure):
+    """PROCESSENTRY32W from tlhelp32.h, including the pointer-sized heap ID."""
+
+    _fields_ = [
+        ("dwSize", w.DWORD),
+        ("cntUsage", w.DWORD),
+        ("th32ProcessID", w.DWORD),
+        ("th32DefaultHeapID", c.c_size_t),
+        ("th32ModuleID", w.DWORD),
+        ("cntThreads", w.DWORD),
+        ("th32ParentProcessID", w.DWORD),
+        ("pcPriClassBase", w.LONG),
+        ("dwFlags", w.DWORD),
+        ("szExeFile", w.WCHAR * w.MAX_PATH),
+    ]
+
+
+kernel.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
+for _step in (kernel.Process32FirstW, kernel.Process32NextW):
+    _step.argtypes = [w.HANDLE, c.POINTER(_ProcessEntry)]
+    _step.restype = w.BOOL
+
+
+def process_snapshot() -> dict[int, tuple[int, int]]:
+    """Read parent IDs and thread counts in one system-wide enumeration."""
+    handle = kernel.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if handle == w.HANDLE(-1).value:
+        raise c.WinError(c.get_last_error())
+    try:
+        rows = {}
+        entry = _ProcessEntry()
+        entry.dwSize = c.sizeof(entry)
+        if not kernel.Process32FirstW(handle, c.byref(entry)):
+            raise c.WinError(c.get_last_error())
+        while True:
+            rows[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.cntThreads)
+            if not kernel.Process32NextW(handle, c.byref(entry)):
+                error = c.get_last_error()
+                if error != 18:  # ERROR_NO_MORE_FILES
+                    raise c.WinError(error)
+                return rows
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def inspect_target(pid: int, *, terminate_birth: int | None = None) -> int:
     # PROCESS_QUERY_LIMITED_INFORMATION, plus PROCESS_TERMINATE on demand.
     access = 0x1000 if terminate_birth is None else 0x1001

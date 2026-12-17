@@ -48,6 +48,7 @@ def test_install_lifecycle(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     with pytest.raises(ValueError):
         managed.manage(tmp_path, "install", "../other", "1")
     setup_fake(tmp_path, uid)
+    assert (tmp_path / (uid + ".receipt")).stat().st_mode & 0o077 == 0
     assert calls[0][0] == "uv" and any("pip" in c for c in calls)
     with pytest.raises(FileExistsError):
         setup_fake(tmp_path, uid)

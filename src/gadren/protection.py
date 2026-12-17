@@ -88,10 +88,10 @@ class Keys:
         self._native().set_password(self.service, key.hex(), value)
         # Publishing exclusively prevents a concurrent first launch replacing a key.
         try:
-            with self.identity.open("xb") as f:
-                f.write(key_id(key))
-            with self.path.open("xb") as f:
-                f.write(key)
+            for path, data in ((self.identity, key_id(key)), (self.path, key)):
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
         except FileExistsError:
             pass
         return self._read()

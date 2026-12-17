@@ -321,9 +321,13 @@ def receive(source: IO[bytes]) -> Batch:
         data.extend(part["data"])
         if i + 1 == part["parts"]:
             break
+    return decode_batch(bytes(data), expected[:2])
+
+
+def decode_batch(data: bytes, expected: tuple[str, int] | None = None) -> Batch:
     try:
-        fields = codec.decode(SCHEMA, "Batch", bytes(data))
-        if (fields["epoch"], fields["seq"]) != expected[:2]:
+        fields = codec.decode(SCHEMA, "Batch", data)
+        if expected is not None and (fields["epoch"], fields["seq"]) != expected:
             raise ValueError
         fields["system_io"] = SystemIO(**(fields["system_io"] or {}))
         fields["cpu_per_core"] = tuple(fields["cpu_per_core"] or ())

@@ -12,10 +12,36 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from pathlib import Path
 
-    from pytest import MonkeyPatch
+    from pytest import LogCaptureFixture, MonkeyPatch
 
     from gadren.recording_schema import Publication
     from gadren.recording_schema import State as RecordingState
+
+
+def test_creation_durability(monkeypatch: MonkeyPatch, caplog: LogCaptureFixture) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from gyldan_shared import Catalog, CreationWarning
+
+    from gadren import recording_schema
+
+    catalog = Mock(spec=Catalog)
+    db = catalog.create.return_value
+    db.creation_warnings = (CreationWarning("unconfirmed", "ReFS", "", "Sync uncertain"),)
+    monkeypatch.setattr(recording_schema, "sys", SimpleNamespace(platform="win32"))
+    recording_schema.create_database(catalog, "test")
+    catalog.create.assert_called_once_with(
+        "test", directory_durability="allow_best_effort"
+    )
+    assert "Sync uncertain" in caplog.text
+
+    caplog.clear()
+    db.creation_warnings = ()
+    monkeypatch.setattr(recording_schema, "sys", SimpleNamespace(platform="linux"))
+    recording_schema.create_database(catalog, "test")
+    catalog.create.assert_called_with("test", directory_durability="required")
+    assert not caplog.records
 
 
 def test_history(tmp_path: Path) -> None:

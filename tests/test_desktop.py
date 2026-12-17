@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -36,14 +37,26 @@ def exercise(root: Path) -> None:
                 and settings[0].enabled
                 and settings[0].label == "Settings"
             )
-            desk.host.module.run(native, desk.host, 2.3)
-            assert not desk.errors, desk.errors
             from PySide6.QtCore import Qt
-            from PySide6.QtWidgets import QWidget
+            from PySide6.QtWidgets import QApplication, QWidget
 
             from gadren.actions import page_widget
             from gadren.qt_table import ProcessTable
 
+            desk.host.module.run(native, desk.host, 0.8)
+            # On a Pi the first inventory can overlap Qt startup and a
+            # reconnect. Wait for a delta, not a fixed number of seconds.
+            deadline = time.monotonic() + 10
+            while True:
+                desk.host.tick()
+                QApplication.processEvents()
+                assert not desk.errors, desk.errors
+                latest = source.latest
+                if isinstance(latest, View) and latest.sample and latest.sample.seq > 0:
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"No second sample. Monitor error {monitor.error}")
+                time.sleep(0.02)
             page = page_widget(next(iter(desk.sessions.values())))
             assert page is not None, desk.errors
             assert all(
@@ -64,12 +77,6 @@ def exercise(root: Path) -> None:
                 assert (
                     table.model().headerData(i, Qt.Orientation.Horizontal, role) & flag
                 )
-            latest = source.latest
-            assert (
-                isinstance(latest, View)
-                and latest.sample is not None
-                and latest.sample.seq > 0
-            )
             table.open_row(0)
             assert len(desk.sessions) == 2 and not desk.errors, desk.errors
             first, second = desk.sessions.values()
