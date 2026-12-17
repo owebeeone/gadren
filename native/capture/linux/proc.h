@@ -1,5 +1,6 @@
 #pragma once
 
+#include "limits.hpp"
 #include <array>
 #include <charconv>
 #include <filesystem>
@@ -130,10 +131,13 @@ struct Stat {
         const auto p = number(fields[ppid]), g = number(fields[pgid]), u = number(fields[user]),
                    s = number(fields[system]), n = number(fields[count]),
                    b = number(fields[created]);
-        if (!(p && g && u && s && n && b)) {
+        if (!(p && g && u && s && n && b) || *b >= linux_boot_tick) {
             return {};
         }
-        return Stat{std::string(name), *p, *g, *u + *s, *n, *b};
+        // Only a verified tick zero gets the reserved token. A failed stat
+        // read still follows the sample-scoped unknown identity path.
+        const auto birth_token = *b ? *b : linux_boot_tick;
+        return Stat{std::string(name), *p, *g, *u + *s, *n, birth_token};
     }
 };
 } // namespace gadren::proc

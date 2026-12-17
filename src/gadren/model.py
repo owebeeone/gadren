@@ -11,6 +11,11 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
 
+# Linux can report a real start in boot tick zero. Reserve the largest positive
+# wire integer for that tick so existing positive tokens retain their meaning.
+LINUX_BOOT_TICK = (1 << 63) - 1
+
+
 class Row(msgspec.Struct, frozen=True):
     pid: int
     birth: int  # OS birth token, zero is sample-scoped

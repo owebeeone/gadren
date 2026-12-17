@@ -13,7 +13,15 @@ from typing import TYPE_CHECKING, NamedTuple
 import msgspec
 import psutil
 
-from .model import Batch, NamespaceTraffic, Row, Snapshot, SystemIO, reduce_batch
+from .model import (
+    LINUX_BOOT_TICK,
+    Batch,
+    NamespaceTraffic,
+    Row,
+    Snapshot,
+    SystemIO,
+    reduce_batch,
+)
 from .protection import protect
 
 if TYPE_CHECKING:
@@ -76,6 +84,13 @@ def _linux_stat(pid: int) -> list[bytes]:
     return data.rsplit(b")", 1)[1].split()
 
 
+def _linux_birth(raw: bytes) -> int:
+    ticks = int(raw)
+    if not 0 <= ticks < LINUX_BOOT_TICK:
+        raise ValueError("invalid process start tick")
+    return ticks if ticks else LINUX_BOOT_TICK
+
+
 def process_birth(p: psutil.Process) -> int:
     if sys.platform == "win32":
         from .windows import inspect_target
@@ -83,7 +98,7 @@ def process_birth(p: psutil.Process) -> int:
         return inspect_target(p.pid)
     if sys.platform.startswith("linux"):
         # Kernel start ticks avoid round-tripping high precision via a float.
-        return int(_linux_stat(p.pid)[19])
+        return _linux_birth(_linux_stat(p.pid)[19])
     return round(p.create_time() * 1_000_000)
 
 
@@ -160,7 +175,7 @@ def portable() -> Iterator[RawReading]:
             p = psutil.Process(pid)
             if linux:
                 stat = _linux_stat(pid)
-                birth, ppid, pgid = int(stat[19]), int(stat[1]), int(stat[2])
+                birth, ppid, pgid = _linux_birth(stat[19]), int(stat[1]), int(stat[2])
             else:
                 birth = process_birth(p)
                 pgid = None

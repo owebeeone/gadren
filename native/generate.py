@@ -6,7 +6,8 @@ from pathlib import Path
 from taut.gen import cpp, cpp_runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from gadren import protocol as wire  # noqa: E402
+from gadren import protocol as wire
+from gadren.model import LINUX_BOOT_TICK
 
 
 def generate(directory: Path) -> None:
@@ -29,6 +30,7 @@ def generate(directory: Path) -> None:
     (directory / "changes.inc").write_text("\n".join(changes), encoding="utf-8")
     (directory / "limits.hpp").write_text(
         "#pragma once\nnamespace gadren {\n"
+        f"constexpr auto linux_boot_tick = {LINUX_BOOT_TICK}LL;\n"
         f"constexpr auto max_batch = {wire.MAX_BATCH}u;\n"
         f"constexpr auto max_frame = {wire.MAX_FRAME}u;\n"
         f"constexpr auto chunk_size = {wire.CHUNK}u;\n"
