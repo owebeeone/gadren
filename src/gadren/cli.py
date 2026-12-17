@@ -7,7 +7,8 @@ import sys
 from importlib.metadata import version
 from pathlib import Path
 
-from .feed import Monitor, destination, serve
+from .feed import Monitor, serve
+from .remote import collector_path, destination
 from .store import Machine, default_store, sessions
 
 
@@ -53,7 +54,14 @@ def main() -> int:
         type=Path,
         help="trusted Gadren wheel for the remote platform (install only)",
     )
-    p.add_argument("--environment", help="managed remote environment ID")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--environment", help="managed remote environment ID")
+    source.add_argument(
+        "--collector-path",
+        type=collector_path,
+        metavar="PATH",
+        help="absolute remote path to a preinstalled gadren or gadren.exe",
+    )
     p.add_argument(
         "--from-session",
         help="start a new monitor using the saved Machine from this session",
@@ -78,6 +86,12 @@ def main() -> int:
     )
     p.add_argument("--protocol", type=int, help="binary producer protocol version")
     args = p.parse_args()
+    if args.collector_path and (
+        not args.ssh or args.mode not in ("monitor", "desktop") or args.from_session
+    ):
+        p.error(
+            "--collector-path requires monitoring with an explicit --ssh destination"
+        )
     if bool(args.wheel) != (args.mode == "install"):
         p.error("--wheel is required exclusively with install")
     if args.mode == "collect":
@@ -126,6 +140,7 @@ def main() -> int:
         if saved.host:
             args.ssh = destination(saved.host)
             args.environment = saved.environment
+            args.collector_path = saved.collector_path
     if args.mode == "sessions":
         for session_name in sessions(root):
             if args.usage:
@@ -169,6 +184,7 @@ def main() -> int:
                 age=args.max_age or saved.age,
                 size=args.max_bytes or saved.size,
                 environment=args.environment or "",
+                collector_path=args.collector_path or "",
                 metrics_only=args.metrics_only or saved.metrics_only,
                 machine_id=args.ssh or "local",
             )

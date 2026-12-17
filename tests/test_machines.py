@@ -5,13 +5,16 @@ from __future__ import annotations
 import os
 import sys
 import time
+from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
+import msgspec
 import pytest
 
 from gadren.live import Live
-from gadren.machines import MachinePanel, Sources, saved
+from gadren.machines import BOOK, MachinePanel, Sources, save, saved
+from gadren.recording_schema import MACHINE_FIELDS, Catalog, create_database
 from gadren.store import Machine, Reader, Recorder, sessions
 
 if TYPE_CHECKING:
@@ -66,6 +69,27 @@ def test_saved_machines(tmp_path: Path) -> None:
         assert r.read().machine.host == "sample"
 
 
+def test_saved_preinstalled_path_upgrades_existing_profiles(tmp_path: Path) -> None:
+    old = Machine(host="demo.invalid", metrics_only=True, version="old")
+    with create_database(Catalog(tmp_path), BOOK) as db:
+        handle = db.get_handle()
+        with handle.transaction():
+            fields = dict(MACHINE_FIELDS)
+            del fields["collector_path"]
+            handle.define_concept("Machine", fields)
+            data = msgspec.to_builtins(old)
+            del data["collector_path"]
+            key = handle.create_record("Machine", data)
+    assert saved(tmp_path) == {key: old}
+    profile = msgspec.structs.replace(
+        old, collector_path=str(PurePosixPath("/", "tools", "bin", "gadren"))
+    )
+    save(tmp_path, key, old, profile)
+    assert saved(tmp_path) == {key: profile}
+    save(tmp_path, key, profile, old)
+    assert saved(tmp_path) == {key: old}
+
+
 def test_panel_remote_and_ownership(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     calls = []
 
@@ -86,11 +110,19 @@ def test_panel_remote_and_ownership(tmp_path: Path, monkeypatch: MonkeyPatch) ->
             return {item.id: item for item in panel.form(tab)}
 
         try:
+            assert panel is not None
             invoke(items()["add-machine"])
+            path = str(PurePosixPath("/", "tools", "bin", "gadren"))
+            invoke(items()["collector_path"], path)
+            invoke(items()["save"])
+            assert panel.notice and not calls
             invoke(items()["host"], "demo.invalid")
+            invoke(items()["environment"], "a" * 32)
+            invoke(items()["save"])
+            assert panel.notice and not calls
+            invoke(items()["environment"], "")
             invoke(items()["interval"], "500")
             invoke(items()["save"])
-            assert panel is not None
             assert not panel.notice and not calls
             [key] = panel.profiles
             invoke(items()["start-" + key])
@@ -103,7 +135,8 @@ def test_panel_remote_and_ownership(tmp_path: Path, monkeypatch: MonkeyPatch) ->
                 while time.monotonic() < deadline and not reader.read().sample:
                     time.sleep(0.05)
                 assert reader.read().sample
-            assert calls == [("demo.invalid", "gadren collect --protocol 2")]
+            assert calls == [("demo.invalid", f"{path} collect --protocol 2")]
+            assert saved(tmp_path)[key].collector_path == path
             invoke(items()["open-" + name])
             [link] = opened
             assert sources.resolve(link.params["recording"]).name == name
@@ -183,9 +216,11 @@ def exercise(root: Path) -> None:
             page.click("metrics-only")
             pump()
             page.type_text("host", "test.invalid")
+            path = str(PurePosixPath("/", "tools", "bin", "gadren"))
+            page.type_text("collector_path", path)
             page.click("save")
             pump()
-            assert len(saved(root)) == 1
+            assert [m.collector_path for m in saved(root).values()] == [path]
             assert not page.has("open-" + older.name)
             assert (
                 len(

@@ -72,7 +72,9 @@ script in the environment's Scripts directory.
 
 Open **Gadren → Machines**. Choose **Add machine** to save a local source
 or an SSH destination such as an existing SSH alias. New profiles default to
-metrics only. An environment ID is optional for an existing managed installation.
+metrics only. Leave both installation fields blank to use the remote login's
+`PATH`. For a preinstalled copy elsewhere, enter its **Remote collector path**.
+For a managed installation, enter only its environment ID.
 **Save as…** copies the settings from an earlier recording. Gadren keeps the
 profiles as Machine records in the local Gyldan catalog. SSH manages credentials.
 
@@ -246,13 +248,34 @@ names, timing, host aliases and resource counters remain visible in storage.
 
 Use only a trusted host with a verified SSH host key and working noninteractive
 authentication. Gadren uses the SSH client and configuration, including aliases.
-A preinstalled compatible collector must expose `gadren` on the remote command
-path. The monitor owns the local catalog.
+The monitor owns the local catalog. By default the remote SSH session must
+find a compatible `gadren` on its command path.
 
 ```sh
 gadren monitor --ssh user@hostname --metrics-only
 gadren view
 ```
+
+If the remote executable is outside that path, set `COLLECTOR` to its full
+path on the remote host and run the following command.
+
+```sh
+gadren monitor --ssh user@hostname --collector-path "$COLLECTOR" --metrics-only
+```
+
+Use the executable itself, ending in `bin/gadren` for a POSIX virtual
+environment or `Scripts/gadren.exe` for a Windows one. Windows accepts
+drive-letter paths with either slash style. Use a path with only ASCII
+letters, digits, dots, underscores, plus signs and hyphens between
+separators. Spaces, traversal components, shell expansions and command
+arguments are rejected. The remote command always uses the fixed collector
+arguments. Saved profiles, retries and `--from-session` reuse that path.
+
+If launch fails, check the status in **Machines → Refresh**. Verify that
+the SSH alias can authenticate without prompting and that the remote
+login can run the selected executable. Configure any non-default key in
+SSH or load it into your SSH agent. Gadren keeps remote stderr out of
+the recording and uses local error messages.
 
 For optional managed setup on a POSIX host with Python 3.12+, supply a trusted
 Gadren wheel matching the remote platform and the local version. The following

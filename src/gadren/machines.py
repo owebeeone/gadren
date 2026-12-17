@@ -9,15 +9,16 @@ from typing import TYPE_CHECKING
 
 import msgspec
 from gryth import ToolLink
+from gyldan_core import PropertyType
 from pyrolyze.desktop import PanelItem as Item
 
-from .feed import Monitor, destination
+from .feed import Monitor
 from .history import inventory
 from .live import Live
 from .panel_state import LIST, host_label, when
 from .recording_schema import create_database
 from .records import set_changes
-from .remote import check_id
+from .remote import check_source
 from .store import MACHINE_FIELDS, Catalog, Machine, sessions
 
 if TYPE_CHECKING:
@@ -64,6 +65,14 @@ def save(
         with handle.transaction():
             if not exists:
                 handle.define_concept("Machine", MACHINE_FIELDS)
+            elif machine is not None:
+                # Upgrade the saved connections book on write. Old recordings
+                # stay read-only and default to the original PATH launcher.
+                concept = handle.get_concept("Machine")
+                if "collector_path" not in concept.get_property_definitions():
+                    concept.define_property(
+                        "collector_path", PropertyType.STRING, False
+                    )
             if key:
                 if _machine(handle.record(key)) != previous:
                     raise ValueError("Connection changed. Refresh and try again.")
@@ -103,12 +112,6 @@ class Sources:
             raise ValueError("Refresh the connection before starting.")
         if key in self.owned and self.owned[key].thread.is_alive():
             raise ValueError("Already monitoring this connection.")
-        if machine.host:
-            destination(machine.host)
-        if machine.environment and (
-            not machine.host or not check_id(machine.environment)
-        ):
-            raise ValueError("Invalid remote environment.")
         monitor = Monitor(self.root, machine)
         monitor.start()
         self.owned[key] = monitor
@@ -130,17 +133,17 @@ class Editor:
     original: Machine
     host: str
     environment: str
+    collector_path: str
     interval: str
     metrics: bool
 
     def machine(self) -> Machine:
         m = self.original
-        host = destination(self.host.strip()) if self.host.strip() else ""
+        host = self.host.strip()
         env = self.environment.strip()
-        if env and (not host or not check_id(env)):
-            raise ValueError(
-                "Enter a valid managed environment ID and SSH destination."
-            )
+        path = self.collector_path.strip()
+        check_source(host, env, path)
+        same_source = (host, env, path) == (m.host, m.environment, m.collector_path)
         try:
             interval = int(self.interval)
             if not 250 <= interval <= 60000:
@@ -151,9 +154,10 @@ class Editor:
             m,
             host=host,
             environment=env,
+            collector_path=path,
             interval_ms=interval,
             metrics_only=self.metrics,
-            version=m.version if (host, env) == (m.host, m.environment) else "",
+            version=m.version if same_source else "",
             machine_id=m.machine_id if self.key else uuid.uuid4().hex,
         )
 
@@ -203,6 +207,7 @@ class MachinePanel:
             machine,
             machine.host,
             machine.environment,
+            machine.collector_path,
             str(machine.interval_ms),
             machine.metrics_only,
         )
@@ -237,7 +242,8 @@ class MachinePanel:
             )
             for key, label in (
                 ("host", "SSH destination · leave blank for local"),
-                ("environment", "Managed environment ID · optional"),
+                ("collector_path", "Remote collector path · blank for PATH"),
+                ("environment", "Managed environment ID · instead of a path"),
                 ("interval", "Sample interval (ms)"),
             ):
                 yield Item(key + "-label", "label", label)
@@ -326,13 +332,23 @@ class MachinePanel:
     def profile_controls(self, key: str, m: Machine) -> Iterator[Item]:
         readonly = self.sources.view_only
         info = "Metrics only" if m.metrics_only else "Encrypted details"
+        if m.collector_path:
+            info += f" · {m.collector_path}"
+        elif m.environment:
+            info += " · managed"
         yield Item(
             "info-" + key,
             "hint",
-            f"{m.interval_ms} ms · {info}" + (" · managed" if m.environment else ""),
+            f"{m.interval_ms} ms · {info}",
         )
         if not readonly:
             if key in self.sources.owned:
+                monitor = self.sources.owned[key]
+                run = next((r for r in self.recordings if r.name == monitor.name), None)
+                if monitor.error:
+                    yield Item("error-" + key, "hint", monitor.error)
+                elif run and run.state.status.startswith("gap ·"):
+                    yield Item("retry-" + key, "hint", run.state.status)
                 yield Item(
                     "stop-" + key,
                     "button",

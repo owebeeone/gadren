@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import PureWindowsPath
 from typing import TYPE_CHECKING
 
 import pytest
@@ -17,8 +18,8 @@ if TYPE_CHECKING:
     from pytest import MonkeyPatch
 
 
-@pytest.mark.parametrize("remote", [False, True])
-def test_installed_monitor(tmp_path: Path, remote: bool) -> None:
+@pytest.mark.parametrize("source", ["local", "ssh", "path"])
+def test_installed_monitor(tmp_path: Path, source: str) -> None:
     root = tmp_path / "data"
     args = [
         "gadren",
@@ -32,16 +33,19 @@ def test_installed_monitor(tmp_path: Path, remote: bool) -> None:
         "0.25",
     ]
     env = dict(os.environ)
-    if remote:
+    if source != "local":
         if os.name == "nt":
             pytest.skip("POSIX SSH stand-in")
+        if source == "path":
+            args.extend(["--collector-path", str(tmp_path / "gadren")])
+        env["EXPECTED"] = args[-1] if source == "path" else "gadren"
         ssh = tmp_path / "ssh"
         shell = shutil.which("sh")
         assert shell is not None
         ssh.write_text(
             "#!"
             + shell
-            + '\nfor last do :; done\n[ "$last" = "gadren collect --protocol 2" ] || exit 43\nexec gadren collect --protocol 2\n'
+            + '\nfor last do :; done\n[ "$last" = "$EXPECTED collect --protocol 2" ] || exit 43\nexec gadren collect --protocol 2\n'
         )
         ssh.chmod(0o700)
         env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
@@ -50,6 +54,26 @@ def test_installed_monitor(tmp_path: Path, remote: bool) -> None:
         args, env=env, timeout=12, stdout=subprocess.PIPE, check=True
     )
     assert result.returncode == 0
+    if source == "path":
+        name = result.stdout.decode().strip()
+        resumed = subprocess.check_output(
+            [
+                "gadren",
+                "monitor",
+                "--store",
+                str(root),
+                "--from-session",
+                name,
+                "--count",
+                "3",
+            ],
+            env=env,
+            timeout=12,
+            text=True,
+        ).strip()
+        assert resumed != name
+        with Reader(root, resumed) as reader:
+            assert reader.read().machine.collector_path == env["EXPECTED"]
     with Reader(root, sessions(root)[0]) as reader:
         v = reader.read()
         assert v.status == "stopped"
@@ -164,3 +188,61 @@ def test_reuse_machine(tmp_path: Path) -> None:
         state = reader.read()
         assert state.machine.bucket == 60 and state.machine.interval_ms == 500
         assert state.machine.metrics_only
+
+
+def test_preinstalled_command_is_one_executable() -> None:
+    from gadren.remote import launcher
+
+    windows = str(PureWindowsPath("D:", "\\", "Tools", "Scripts", "gadren.exe"))
+    assert launcher("", windows) == windows.replace("\\", "/") + " collect --protocol 2"
+    with pytest.raises(ValueError):
+        launcher("", "relative/gadren")
+    for value in (
+        "gadren --help",
+        "tools/../gadren",
+        "tools//gadren",
+        "x;id/gadren",
+        "x\nfoo/gadren",
+        "$(id)/gadren",
+        "x&whoami/gadren",
+        "x%PATH%/gadren",
+        "x/gadren --option",
+        "x/python",
+    ):
+        with pytest.raises(ValueError):
+            launcher("", "/" + value)
+
+
+@pytest.mark.parametrize(
+    "code,reason", [(255, "SSH failed"), (127, "check collector path")]
+)
+def test_ssh_startup_failure(
+    tmp_path: Path, monkeypatch: MonkeyPatch, code: int, reason: str
+) -> None:
+    import time
+
+    from gadren.feed import Monitor
+    from gadren.store import Machine
+
+    def failed(host: str, command: str) -> list[str]:
+        return [
+            sys.executable,
+            "-c",
+            f"import sys; print('private text', file=sys.stderr);sys.exit({code})",
+        ]
+
+    monkeypatch.setattr("gadren.feed.ssh", failed)
+    monitor = Monitor(tmp_path, Machine(host="demo.invalid", metrics_only=True))
+    try:
+        name = monitor.start()
+        deadline = time.monotonic() + 5
+        with Reader(tmp_path, name) as reader:
+            while time.monotonic() < deadline:
+                state = reader.read()
+                if reason in state.status:
+                    break
+                time.sleep(0.05)
+            assert reason in state.status and "private text" not in state.status
+            assert state.sample is None
+    finally:
+        monitor.close()

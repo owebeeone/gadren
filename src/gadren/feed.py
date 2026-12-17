@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import queue
 import random
-import re
 import subprocess
 import sys
 import threading
@@ -20,6 +19,7 @@ from . import protocol
 from .collector import Sampler
 from .model import difference
 from .protection import Keys, key_id
+from .remote import check_source, launcher, ssh
 from .store import Machine, Recorder
 
 if TYPE_CHECKING:
@@ -29,30 +29,6 @@ if TYPE_CHECKING:
 
     from ._types import Delivery, Fields, NetworkSample
     from .model import Batch
-
-
-def destination(value: str) -> str:
-    if not re.fullmatch(r"(?:[\w.][\w.-]*@)?[\w][\w.-]*", value, flags=re.ASCII):
-        raise ValueError("use an SSH host alias or [user@]hostname")
-    return value
-
-
-def ssh(host: str, command: str) -> list[str]:
-    return [
-        "ssh",
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "ServerAliveInterval=10",
-        "--",
-        destination(host),
-        command,
-    ]
 
 
 def capture(sampler: Sampler, interval_ms: int, stop: Event) -> Iterator[Batch]:
@@ -119,15 +95,14 @@ def serve(source: BinaryIO, out: BinaryIO) -> None:
         )
 
 
+class _LaunchFailure(ConnectionError):
+    """Only locally defined messages may appear in recording status."""
+
+
 def _remote(
     machine: Machine, key: bytes, stop: Event
 ) -> Generator[Delivery, None, None]:
-    cmd = "gadren collect --protocol 2"
-    if machine.environment:
-        from .remote import launcher
-
-        cmd = launcher(machine.environment)
-    cmdline = ssh(machine.host, cmd)
+    cmdline = ssh(machine.host, launcher(machine.environment, machine.collector_path))
     events: queue.Queue[tuple[Batch | Fields | Exception, float, float]] = queue.Queue(
         maxsize=8
     )
@@ -178,6 +153,21 @@ def _remote(
                 if arrived > deadline:
                     raise TimeoutError
                 if isinstance(item, Exception):
+                    if header is None:
+                        # Don't copy any remote output into logs or the catalog.
+                        try:
+                            code = child.wait(timeout=0.2)
+                        except subprocess.TimeoutExpired:
+                            code = None
+                        if code == 255:
+                            raise _LaunchFailure(
+                                "SSH failed · check access and host key"
+                            )
+                        if code in (126, 127) and not machine.environment:
+                            raise _LaunchFailure(
+                                "Cannot start Gadren · check collector path"
+                            )
+                        raise _LaunchFailure("Collector handshake failed")
                     raise item
                 if header is None:
                     assert isinstance(item, dict)
@@ -254,6 +244,7 @@ def _local(
 
 class Monitor:
     def __init__(self, root: Path, machine: Machine, count: int = 0) -> None:
+        check_source(machine.host, machine.environment, machine.collector_path)
         self.root = root
         self.machine = machine
         self.stop = threading.Event()
@@ -334,7 +325,12 @@ class Monitor:
             except (OSError, ValueError, EOFError) as exc:
                 if self.stop.is_set():
                     break
-                writer.mark(f"gap · {type(exc).__name__} · retry in {delay}s")
-                print(writer.state.status, file=sys.stderr)
+                reason = (
+                    str(exc) if isinstance(exc, _LaunchFailure) else type(exc).__name__
+                )
+                writer.mark(f"gap · {reason} · retry in {delay}s")
+                print(
+                    self.machine.host or "local", writer.state.status, file=sys.stderr
+                )
                 self.stop.wait(delay * random.uniform(0.85, 1))
                 delay = min(60, delay * 2)

@@ -3,6 +3,25 @@
 Local build 0.1.0. [Run instructions](../README.md),
 [requirements](REQUIREMENTS.md) and [design](GadrenDesign.md).
 
+## Preinstalled SSH collectors · 18 December 2026
+
+G6, G9 and G10 now cover an explicit preinstalled executable path through
+the Machines editor, CLI and session reuse. Saving an existing connections
+book adds an optional string property to Machine in the same transaction.
+Earlier recordings default to the standard SSH command. Selecting managed
+setup and an executable together is rejected. The monitor validates the
+path before launch and never runs a user-supplied command line.
+
+On the Mac, two saved metrics-only profiles used the installed native
+collectors on zt-rpi (4 logical CPUs) and zt-dabeest (24 logical CPUs).
+Neither login needed a change to its command path. The Windows login used
+a temporary SSH agent with the existing identity. Each live query received
+the initial inventory and four deltas. Closing the two test SSH connections
+caused one gap per host, followed by a fresh inventory and two deltas.
+Both original snapshots remained readable. Each new monitor launched via
+`--from-session` captured two more samples without gaps. All recordings
+used a temporary local catalog. No remote installation was needed.
+
 ## Native streaming · 17 December 2026
 
 Gadren now builds a CPython 3.12 stable ABI extension on Windows and Linux.
@@ -81,8 +100,8 @@ separately before proposing changes to dependencies. In the SSH runs the
 Mac receiver spent about 18 ms of thread CPU per Windows delta and 53 ms
 per Pi delta in the recorder append call, compared with about 2 ms in TAUT
 decoding. This indicates where to profile. It does not establish a defect
-in Gyldan. The SSH launcher path limitation below remains relevant for
-deployment. Neither issue prevents running the native collector.
+in Gyldan. The explicit collector path added on 18 December addresses
+the deployment limitation described below.
 
 ## Earlier Python adapter checks · 17 December 2026
 
@@ -133,11 +152,10 @@ installation. Static checking passed for 69 files on the development Mac.
   A group-writable umask previously produced receipts and key bindings
   that failed Gadren's own checks. New files use owner-only permissions.
 
-**Deployment follow-up.** Neither SSH login found `gadren` on its default
-command path. The ordinary preinstalled launcher needs that command in a
-noninteractive SSH session. Verify it before starting a persistent monitor.
-Managed setup is available on POSIX. These tests left the SSH configuration
-and login paths unchanged.
+**Deployment observation.** Neither SSH login found `gadren` on its default
+command path. The 18 December launcher supports an explicit path on both
+platforms. Managed setup remains available on POSIX. These tests left the
+SSH configuration and login paths unchanged.
 
 **CPU follow-up.** After the test suites stopped, `tools/measure.py --seconds 30`
 measured the local headless recorder with real process counters and synthetic

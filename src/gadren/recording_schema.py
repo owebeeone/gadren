@@ -43,6 +43,7 @@ MACHINE_FIELDS = {
     "age": "number",
     "size": "number",
     "environment": "string",
+    "collector_path": "string",
     "version": "string",
     "metrics_only": "boolean",
     "machine_id": "string",
@@ -103,6 +104,7 @@ class Machine(msgspec.Struct, frozen=True):
     version: str = ""
     metrics_only: bool = False
     machine_id: str = "local"
+    collector_path: str = ""
 
     def __post_init__(self) -> None:
         if (
