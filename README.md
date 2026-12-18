@@ -169,11 +169,14 @@ recordings without conversion.
 
 To find the right data in Admin, select **main**, open **Folder** and
 follow an entry for the machine and time you want. Each **Bucket** links
-to its recording and lists its overlay in `handle_id`. In **Handles → Map**,
-select that child to query **Session**, **Sample**, **Process** and
+to its recording and has a typed `handle_id` link to its overlay. Open the
+handle link in Admin to query **Session**, **Sample**, **Process** and
 **ProcessMetrics**. A recording's `latest_handle` identifies its most
 recently published bucket. Check **Session** on that overlay for its
 current status. All overlays inherit the directory and schema from Main.
+The next recording with an updated writer upgrades the existing Bucket
+field definition on Main while preserving its stored UUIDs. Use matching
+Gyldan builds for the recorders and Admin when opening the upgraded schema.
 
 Each overlay starts with a complete baseline before Main publishes the
 folder entry. Thereafter the sample, process updates and session progress

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
 import msgspec
-from gyldan_core import HandleEnum
+from gyldan_core import HandleEnum, PropertyType, PropertyValue
 from gyldan_core.errors import DatabaseRefused, NotThere, WriterBusy
 
 from .recording_schema import (
@@ -102,13 +102,17 @@ def _open(catalog: Catalog) -> NativeDatabaseSession:
 
 
 def install(main: CoreHandle) -> None:
-    """Install once inside the first Main transaction, before creating any overlays."""
+    """Install the recording schema or update its handle field on Main."""
     try:
         main.concept_id("Recording")
-        return
     except NotThere:
         if main.change != 1:
             raise ValueError("unrecognised Gadren database") from None
+    else:
+        definition = main.get_concept("Bucket").get_property_definition("handle_id")
+        if definition.get_property("property_type").value == "string":
+            definition.set_property("property_type", PropertyValue("handle", PropertyType.STRING))
+        return
     main.define_concept("Sample", SAMPLE_FIELDS)
     define_processes(main)
     main.define_concept("Machine", MACHINE_FIELDS)
@@ -135,7 +139,7 @@ def install(main: CoreHandle) -> None:
     main.define_concept(
         "Bucket",
         {
-            "handle_id": "string",
+            "handle_id": "handle",
             "recording": {
                 "property_type": "concept_instance",
                 "target_concept": "Recording",

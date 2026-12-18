@@ -33,6 +33,35 @@ def _record(root: Path, host: str, gate: Barrier) -> None:
             previous = sample
 
 
+def test_existing_bucket_handle_property_upgrades_without_rewriting_ids(tmp_path: Path) -> None:
+    from gyldan_core import HandleEnum
+    from gyldan_core.errors import NotAcceptable
+
+    from gadren.directory import install
+    from gadren.recording_schema import create_database
+
+    with create_database(Catalog(tmp_path), "gadren") as db:
+        main = db.get_handle()
+        with main.transaction():
+            main.define_concept("Recording", {})
+            main.install_folders()
+            main.define_concept("Bucket", {"handle_id": "string"}, extends=("FolderEntry",))
+        child = main.create_handle(HandleEnum.OVERLAY)
+        with main.transaction():
+            bucket = main.create_record("Bucket", {"handle_id": child.get_id()})
+        with main.transaction():
+            install(main)
+        definition = main.get_concept("Bucket").get_property_definition("handle_id")
+        assert definition.get_property("property_type").value == "handle"
+        assert main.record(bucket)["properties"]["handle_id"] == child.get_id()
+        upgraded = main.change
+        with main.transaction():
+            install(main)
+        assert main.change == upgraded
+        with pytest.raises(NotAcceptable), main.transaction():
+            main.set(bucket, "handle_id", "not a handle UUID")
+
+
 def test_concurrent_creation_and_rotation(tmp_path: Path) -> None:
     ctx = multiprocessing.get_context("spawn")
     hosts = {"pi", "windows", ""}
