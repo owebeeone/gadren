@@ -21,6 +21,12 @@ if TYPE_CHECKING:
     from ._types import Fields
 
 encode = msgspec.msgpack.encode
+DATABASE = "gadren"
+
+
+def database_name(recording: str) -> str:
+    """Legacy recordings each own their database."""
+    return DATABASE if recording.endswith("-run") else recording
 
 
 def default_store() -> Path:
@@ -122,6 +128,8 @@ class Bucket(msgspec.Struct):
     handle: str = ""
     sample: str = ""
     entry: str = ""
+    cursor: str = ""
+    last: int = 0
 
 
 class State(msgspec.Struct):
@@ -195,10 +203,22 @@ class View(msgspec.Struct, frozen=True):
 def sessions(root: Path) -> list[str]:
     if not root.is_dir():
         return []
-    return sorted(
-        (d.name for d in Catalog(root).databases() if d.name.startswith("gadren-")),
-        reverse=True,
-    )
+    from gyldan_core.errors import NotThere
+
+    catalog = Catalog(root)
+    names = {info.name for info in catalog.databases()}
+    runs = [name for name in names if name.startswith("gadren-")]
+    if DATABASE in names:
+        with catalog.open(name=DATABASE, read_only=True) as db:
+            head = db.get_handle().snapshot(committed=True)
+            try:
+                records = head.records("Recording")
+            except NotThere:
+                if head.change != 1:
+                    raise
+            else:
+                runs.extend(item["properties"]["name"] for item in records)
+    return sorted(runs, reverse=True)
 
 
 def _session_values(state: State) -> Fields:

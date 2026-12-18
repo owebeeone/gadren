@@ -8,18 +8,18 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import msgspec
-from gryth import ToolLink
 from gyldan_core import PropertyType
 from pyrolyze.desktop import PanelItem as Item
 
+from . import directory
 from .feed import Monitor
 from .history import inventory
 from .live import Live
-from .panel_state import LIST, host_label, when
-from .recording_schema import create_database
+from .panel_state import host_label
+from .recording_schema import DATABASE
 from .records import set_changes
 from .remote import check_source
-from .store import MACHINE_FIELDS, Catalog, Machine, sessions
+from .store import Catalog, Machine, sessions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -31,8 +31,7 @@ if TYPE_CHECKING:
     from .history import Recording
 
 MACHINES = "gadren.tasks.machines"
-# Configuration has its own writer in the same Gyldan catalog. It never edits
-# a running monitor's recording or appears in the recording inventory.
+# Existing connection books retain their keys. Fresh catalogs use Main.
 BOOK = "gadren_machines"
 
 
@@ -43,12 +42,17 @@ def _machine(record: Fields) -> Machine | None:
 
 def saved(root: Path) -> dict[str, Machine]:
     catalog = Catalog(root)
-    if not any(d.name == BOOK for d in catalog.databases()):
+    names = {d.name for d in catalog.databases()}
+    source = BOOK if BOOK in names else DATABASE
+    if source not in names:
         return {}
-    with catalog.open(name=BOOK, read_only=True) as db:
+    with catalog.open(name=source, read_only=True) as db:
+        concept = "Machine" if source == BOOK else "Connection"
+        if source == DATABASE and db.get_handle().change == 1:
+            return {}
         return {
             record["id"]: machine
-            for record in db.get_handle().records("Machine")
+            for record in db.get_handle().records(concept)
             if (machine := _machine(record)) is not None
         }
 
@@ -57,14 +61,15 @@ def save(
     root: Path, key: str, previous: Machine | None, machine: Machine | None
 ) -> None:
     catalog = Catalog(root)
-    exists = any(d.name == BOOK for d in catalog.databases())
-    if key and not exists:
+    names = {d.name for d in catalog.databases()}
+    legacy = BOOK in names
+    if key and not legacy and DATABASE not in names:
         raise ValueError("Connection no longer available.")
-    with catalog.open(name=BOOK) if exists else create_database(catalog, BOOK) as db:
-        handle = db.get_handle()
-        with handle.transaction():
-            if not exists:
-                handle.define_concept("Machine", MACHINE_FIELDS)
+    with catalog.open(name=BOOK) if legacy else directory.database(catalog) as db:
+        handle = directory.acquire(db.get_handle)
+        with directory.editing(handle):
+            if not legacy:
+                directory.install(handle)
             elif machine is not None:
                 # Upgrade the saved connections book on write. Old recordings
                 # stay read-only and default to the original PATH launcher.
@@ -74,7 +79,11 @@ def save(
                         "collector_path", PropertyType.STRING, False
                     )
             if key:
-                if _machine(handle.record(key)) != previous:
+                record = handle.record(key)
+                if (
+                    record["concept"] != ("Machine" if legacy else "Connection")
+                    or _machine(record) != previous
+                ):
                     raise ValueError("Connection changed. Refresh and try again.")
                 if machine is None:
                     for field in handle.record(key)["properties"]:
@@ -87,7 +96,9 @@ def save(
                         msgspec.to_builtins(machine),
                     )
             else:
-                handle.create_record("Machine", msgspec.to_builtins(machine))
+                handle.create_record(
+                    "Machine" if legacy else "Connection", msgspec.to_builtins(machine)
+                )
 
 
 class Sources:
@@ -162,41 +173,78 @@ class Editor:
         )
 
 
-class MachinePanel:
+class MachineDirectory:
     def __init__(self, sources: Sources) -> None:
         self.sources = sources
-        self.editor: Editor | None = None
         self.notice = ""
         self.profiles: dict[str, Machine] = {}
         self.recordings: list[Recording] = []
         self.refresh()
 
-    def refresh(self) -> None:
+    def refresh(self, *, reuse_stopped: bool = False) -> None:
+        stopped = (
+            {r.name: r for r in self.recordings if r.state.status == "stopped"}
+            if reuse_stopped
+            else None
+        )
         self.notice = ""
         self.recordings = []
         self.profiles = {}
         try:
             self.profiles = saved(self.sources.root)
-            self.recordings, unavailable = inventory(self.sources.root)
+            self.recordings, unavailable = inventory(
+                self.sources.root, feeds=self.sources.feeds, stopped=stopped
+            )
             if unavailable:
                 self.notice = "Some recordings are unavailable."
         except (OSError, RuntimeError, ValueError, KeyError, msgspec.DecodeError):
             self.notice = "Cannot read the machine catalog."
         self.refreshed = time.time()
 
-    def open_machine(self, tab: Binding, host: str) -> None:
-        # Resolve again on activation. Another monitor may have started after
-        # the panel opened. Never substitute the default machine on failure.
-        self.refresh()
-        selected = max(
+    def latest(self, host: str) -> Recording | None:
+        return max(
             (run for run in self.recordings if run.machine.host == host),
             key=lambda run: run.rank(self.refreshed),
             default=None,
         )
-        if selected:
-            tab.desk.open(ToolLink(LIST, {"recording": selected.name}))
+
+    def hosts(self) -> list[str]:
+        return sorted(
+            {m.host for m in self.profiles.values()}
+            | {r.machine.host for r in self.recordings}
+        )
+
+    def connections(self, host: str) -> Iterator[tuple[str, Machine]]:
+        for key, machine in self.profiles.items():
+            if machine.host == host:
+                yield key, machine
+
+    def apply(self, operation: Callable[..., None], *args: object) -> None:
+        if self.sources.view_only:
+            return
+        try:
+            operation(*args)
+        except ValueError as exc:
+            self.notice = str(exc)
+        except (OSError, RuntimeError, KeyError, msgspec.DecodeError) as exc:
+            self.notice = f"Machine action failed ({type(exc).__name__})."
         else:
-            self.notice = "No recording available for this machine."
+            self.refresh()
+
+
+def connection_info(machine: Machine) -> str:
+    info = "Metrics only" if machine.metrics_only else "Encrypted details"
+    if machine.collector_path:
+        info += f" · {machine.collector_path}"
+    elif machine.environment:
+        info += f" · {machine.environment}"
+    return f"{machine.interval_ms} ms · {info}"
+
+
+class MachinePanel(MachineDirectory):
+    def __init__(self, sources: Sources) -> None:
+        self.editor: Editor | None = None
+        super().__init__(sources)
 
     def edit(self, key: str = "", machine: Machine | None = None) -> None:
         self.notice = ""
@@ -212,25 +260,14 @@ class MachinePanel:
             machine.metrics_only,
         )
 
-    def apply(self, operation: Callable[..., None], *args: object) -> None:
-        if self.sources.view_only:
-            return
-        try:
-            operation(*args)
-        except ValueError as exc:
-            self.notice = str(exc)
-        except (OSError, RuntimeError, KeyError, msgspec.DecodeError) as exc:
-            self.notice = f"Machine action failed ({type(exc).__name__})."
-        else:
-            self.editor = None
-            self.refresh()
-
     def persist(self, remove: bool = False) -> None:
         e = self.editor
         assert e is not None
         if (remove and not e.key) or e.key in self.sources.owned:
             raise ValueError("Stop the monitor before changing the connection.")
         save(self.sources.root, e.key, e.original, None if remove else e.machine())
+
+        self.editor = None
 
     def form(self, tab: Binding) -> Iterator[Item]:
         if self.notice:
@@ -286,92 +323,27 @@ class MachinePanel:
             yield Item("add-machine", "primary", "Add machine", self.edit, row="manage")
         yield Item("refresh-machines", "button", "Refresh", self.refresh, row="manage")
         if readonly:
-            yield Item("viewer", "hint", "View only · choose a machine below.")
-        # Profiles and monitor launches get distinct IDs. The local machine
-        # and each exact SSH destination get one list, regardless of profile.
-        groups: dict[str, list[tuple[str, Machine]]] = {}
-        for key, machine in self.profiles.items():
-            groups.setdefault(machine.host, []).append((key, machine))
-        latest: dict[str, Recording] = {}
-        for candidate in self.recordings:
-            host = candidate.machine.host
-            groups.setdefault(host, [])
-            if host not in latest or candidate.rank(self.refreshed) > latest[host].rank(
-                self.refreshed
-            ):
-                latest[host] = candidate
-        for index, host in enumerate(sorted(groups)):
+            yield Item("viewer", "hint", "View only · open recordings from Launcher.")
+        for index, host in enumerate(self.hosts()):
             yield Item(f"host-{index}", "heading", host_label(host))
-            run = latest.get(host)
-            if run:
-                status = (
-                    "Live"
-                    if run.live(self.refreshed)
-                    else ("Last sample" if run.state.version else run.state.status)
-                )
-                stamp = when(run.state.received or run.state.started)
-                yield Item(f"state-{index}", "hint", f"{status} · {stamp}")
+            profiles = list(self.connections(host))
+            if not readonly and not profiles and (run := self.latest(host)):
                 yield Item(
-                    "open-" + run.name,
-                    "primary",
-                    "Open process list",
-                    lambda h=host: self.open_machine(tab, h),
-                    row=f"open-{index}",
+                    "copy-" + run.name,
+                    "button",
+                    "Save as…",
+                    lambda m=run.machine: self.edit(machine=m),
                 )
-                if not readonly and not groups[host]:
+            for key, machine in profiles:
+                yield Item("info-" + key, "hint", connection_info(machine))
+                if not readonly:
                     yield Item(
-                        "copy-" + run.name,
+                        "edit-" + key,
                         "button",
-                        "Save as…",
-                        lambda m=run.machine: self.edit(machine=m),
-                        row=f"open-{index}",
+                        "Edit",
+                        lambda k=key, m=machine: self.edit(k, m),
+                        enabled=key not in self.sources.owned,
                     )
-            for key, machine in groups[host]:
-                yield from self.profile_controls(key, machine)
-
-    def profile_controls(self, key: str, m: Machine) -> Iterator[Item]:
-        readonly = self.sources.view_only
-        info = "Metrics only" if m.metrics_only else "Encrypted details"
-        if m.collector_path:
-            info += f" · {m.collector_path}"
-        elif m.environment:
-            info += " · managed"
-        yield Item(
-            "info-" + key,
-            "hint",
-            f"{m.interval_ms} ms · {info}",
-        )
-        if not readonly:
-            if key in self.sources.owned:
-                monitor = self.sources.owned[key]
-                run = next((r for r in self.recordings if r.name == monitor.name), None)
-                if monitor.error:
-                    yield Item("error-" + key, "hint", monitor.error)
-                elif run and run.state.status.startswith("gap ·"):
-                    yield Item("retry-" + key, "hint", run.state.status)
-                yield Item(
-                    "stop-" + key,
-                    "button",
-                    "Stop monitor",
-                    lambda k=key: self.apply(self.sources.stop, k),
-                    row=key,
-                )
-            else:
-                yield Item(
-                    "start-" + key,
-                    "button",
-                    "Start monitor",
-                    lambda k=key, machine=m: self.apply(self.sources.start, k, machine),
-                    row=key,
-                )
-            yield Item(
-                "edit-" + key,
-                "button",
-                "Edit",
-                lambda k=key, machine=m: self.edit(k, machine),
-                enabled=key not in self.sources.owned,
-                row=key,
-            )
 
     def cancel(self) -> None:
         self.editor = None

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 
 def test_provider(tmp_path: Path) -> None:
@@ -20,6 +21,9 @@ def test_provider(tmp_path: Path) -> None:
 
 
 def exercise(root: Path) -> None:
+    from qt_page import Page
+
+    from gadren.configuration import CONFIGURATION
     from gadren.desktop import LIST, ToolLink, mounted
     from gadren.feed import Monitor
     from gadren.panels import ProcessRows, _state, inspector_form, process_form
@@ -55,7 +59,9 @@ def exercise(root: Path) -> None:
                 if isinstance(latest, View) and latest.sample and latest.sample.seq > 0:
                     break
                 if time.monotonic() >= deadline:
-                    raise AssertionError(f"No second sample. Monitor error {monitor.error}")
+                    raise AssertionError(
+                        f"No second sample. Monitor error {monitor.error}"
+                    )
                 time.sleep(0.02)
             page = page_widget(next(iter(desk.sessions.values())))
             assert page is not None, desk.errors
@@ -106,6 +112,40 @@ def exercise(root: Path) -> None:
                 assert len(floating) == 1
                 desk.workbench.dock(floating[0])
                 assert not desk.workbench.presentation.floating
+            config = next(entry for entry in menu if entry.id == CONFIGURATION)
+            assert config.label == "Configuration"
+            config.action()
+            desk.host.module.run(native, desk.host, 0.3)
+            config_page = Page(
+                next(t for t in desk.sessions.values() if t.tool_id == CONFIGURATION)
+            )
+            path = config_page.control("catalog-path")
+            assert path.text() == str(root.resolve())
+            assert (
+                path.textInteractionFlags()
+                & Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            assert config_page.control("database-name").text() == "gadren"
+            with patch("gadren.configuration.admin_program", return_value=None):
+                config_page.click("open-admin")
+                desk.host.module.run(native, desk.host, 0.2)
+                assert "PATH" in config_page.control("admin-notice").text()
+            with (
+                patch(
+                    "gadren.configuration.admin_program",
+                    return_value="gyldan-admin-gryth",
+                ),
+                patch(
+                    "gadren.configuration.QProcess.startDetached",
+                    return_value=(True, 42),
+                ) as start,
+            ):
+                config_page.click("open-admin")
+                start.assert_called_once_with(
+                    "gyldan-admin-gryth", [str(root.resolve())]
+                )
+                desk.host.module.run(native, desk.host, 0.2)
+                assert not config_page.has("admin-notice")
             settings[0].action()
             assert [tab.tool_id for tab in desk.sessions.values()].count(
                 "gryth.settings"

@@ -14,9 +14,11 @@ from pyrolyze_qt6.generated_library import PySide6UiLibrary as Q
 from PySide6.QtCore import QMargins, Qt
 
 from .actions import Page
+from .configuration import CONFIGURATION, configuration_form
 from .forms import FormRows, Table
 from .graph_data import graph_data
 from .graph_panel import GraphPanel
+from .launcher import LAUNCHER, launcher_form
 from .machines import machines_form
 from .panel_state import _state
 from .process_inspector import inspector_form
@@ -115,6 +117,16 @@ def ProcessList(tab: Binding) -> None:
 @pyrolyze
 def ProcessInspector(tab: Binding) -> None:
     TaskPanel(tab, inspector_form, "gadren.frame")
+
+
+@pyrolyze
+def Configuration(tab: Binding) -> None:
+    TaskPanel(tab, configuration_form, CONFIGURATION)
+
+
+@pyrolyze
+def Launcher(tab: Binding) -> None:
+    TaskPanel(tab, launcher_form, LAUNCHER)
 
 
 @pyrolyze

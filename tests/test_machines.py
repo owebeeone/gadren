@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 import msgspec
 import pytest
 
+from gadren.launcher import LauncherPanel
 from gadren.live import Live
 from gadren.machines import BOOK, MachinePanel, Sources, save, saved
 from gadren.recording_schema import MACHINE_FIELDS, Catalog, create_database
@@ -21,7 +22,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from gryth import ToolLink
     from gryth_pyrolyze.binding import Binding
     from pyrolyze.desktop import PanelItem as Item
     from pytest import MonkeyPatch
@@ -51,6 +51,7 @@ def test_saved_machines(tmp_path: Path) -> None:
     panel.apply(panel.persist)
     assert not panel.notice
     [(key, original)] = saved(tmp_path).items()
+    assert [info.name for info in Catalog(tmp_path).databases()] == ["gadren"]
     assert original.host == "test@fixture.invalid" and original.age == 3600
     assert original.environment == "a" * 32
     panel.edit(key, original)
@@ -101,9 +102,8 @@ def test_panel_remote_and_ownership(tmp_path: Path, monkeypatch: MonkeyPatch) ->
     with Recorder(tmp_path, Machine(metrics_only=True)) as home:
         local = Live(tmp_path, home.name)
         sources = Sources(local, False)
-        opened: list[ToolLink] = []
-        tab = cast("Binding", SimpleNamespace(desk=SimpleNamespace(open=opened.append)))
-        panel: MachinePanel | None = MachinePanel(sources)
+        tab = cast("Binding", SimpleNamespace())
+        panel: MachinePanel | LauncherPanel | None = MachinePanel(sources)
 
         def items() -> dict[str, Item]:
             assert panel is not None
@@ -125,8 +125,11 @@ def test_panel_remote_and_ownership(tmp_path: Path, monkeypatch: MonkeyPatch) ->
             invoke(items()["save"])
             assert not panel.notice and not calls
             [key] = panel.profiles
+            assert "start-" + key not in items()
+            panel = LauncherPanel(sources)
+            panel.choose("demo.invalid")
             invoke(items()["start-" + key])
-            assert not panel.notice and not opened
+            assert not panel.notice
             monitor = sources.owned[key]
             name = monitor.name
             assert name is not None and name != home.name
@@ -137,13 +140,18 @@ def test_panel_remote_and_ownership(tmp_path: Path, monkeypatch: MonkeyPatch) ->
                 assert reader.read().sample
             assert calls == [("demo.invalid", f"{path} collect --protocol 2")]
             assert saved(tmp_path)[key].collector_path == path
-            invoke(items()["open-" + name])
-            [link] = opened
-            assert sources.resolve(link.params["recording"]).name == name
+            panel.refresh()
+            assert "stop-" + key in items()
+            assert sources.resolve(name).name == name
             assert sources.resolve(None) is local
             viewer = Sources(local, True)
-            controls = [i.id for i in MachinePanel(viewer).form(tab)]
-            assert "open-" + name in controls and "start-" + key not in controls
+            readonly = LauncherPanel(viewer)
+            readonly.choose("demo.invalid")
+            controls = [i.id for i in readonly.form(tab)]
+            assert (
+                "launch-gadren.tasks.list" in controls
+                and "start-" + key not in controls
+            )
             assert "add-machine" not in controls
             with pytest.raises(ValueError):
                 viewer.start(key, panel.profiles[key])
@@ -194,10 +202,10 @@ def exercise(root: Path) -> None:
         with mounted(root, local.name) as (desk, native, source):
             next(i for i in desk.host.menu() if i.label == "Machines").action()
             desk.host.module.run(native, desk.host, 0.9)
-            from PySide6.QtWidgets import QPushButton
             from qt_page import Page
 
             from gadren.graph_controls import _open_sample
+            from gadren.panel_state import CORES, LIST
 
             page = Page(list(desk.sessions.values())[-1])
 
@@ -221,20 +229,53 @@ def exercise(root: Path) -> None:
             page.click("save")
             pump()
             assert [m.collector_path for m in saved(root).values()] == [path]
-            assert not page.has("open-" + older.name)
+            assert not page.has("launch-" + LIST)
+            next(i for i in desk.host.menu() if i.label == "Launcher").action()
+            desk.host.module.run(native, desk.host, 0.4)
+            launcher = list(desk.sessions.values())[-1]
+            page = Page(launcher)
+            picker = page.control("launcher-machine")
             assert (
-                len(
-                    [
-                        i
-                        for i in page.widget.findChildren(QPushButton)
-                        if i.objectName().startswith("open-")
-                    ]
-                )
-                == 2
-            )
-            page.click("open-" + remote.name)
+                picker.count() == 3
+            )  # local, one remote with two runs, saved-only host
+            picker.activated.emit(picker.findText("test.invalid"))
+            pump()
+            assert page.has("no-recording") and not page.has("launch-" + LIST)
+            picker = page.control("launcher-machine")
+            picker.activated.emit(picker.findText("remote.invalid"))
+            pump()
+            page.click("launch-" + LIST)
             tab = list(desk.sessions.values())[-1]
             assert tab.params["recording"] == remote.name
+            assert desk._pane_for(tab.id) == desk._pane_for(launcher.id)
+            from gryth import ToolLink
+
+            from gadren.launcher import LAUNCHER
+
+            desk.open(ToolLink(LAUNCHER), region="compare")
+            desk.host.module.run(native, desk.host, 0.4)
+            comparison = list(desk.sessions.values())[-1]
+            other = Page(comparison)
+            box = other.control("launcher-machine")
+            box.activated.emit(box.findText("remote.invalid"))
+            pump()
+            other.click("launch-" + CORES)
+            cores = list(desk.sessions.values())[-1]
+            assert cores.tool_id == CORES and cores.params["recording"] == remote.name
+            assert desk._pane_for(cores.id) == desk._pane_for(tab.id)
+            assert desk._pane_for(cores.id) != desk._pane_for(comparison.id)
+            count = len(desk.sessions)
+            other.click("launch-" + LIST)
+            assert len(desk.sessions) == count
+            pane = desk._pane_for(tab.id)
+            assert pane and pane.selected == tab.id
+            other.click("launch-" + CORES)
+            assert len(desk.sessions) == count
+            pane = desk._pane_for(cores.id)
+            assert pane and pane.selected == cores.id
+            desk.close(cores.id)
+            desk.close(comparison.id)
+            desk.workbench.select(tab.id)
             until = time.monotonic() + 4
             while time.monotonic() < until and _state(tab).latest is None:
                 desk.delivery.drain()

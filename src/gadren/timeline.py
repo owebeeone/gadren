@@ -10,11 +10,10 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import msgspec
-from gyldan_core import PropertyKey
 
 from .history import READ_ERRORS, inventory, position
 from .records import HistoryRows
-from .store import Reader, _entries, _resolve, _state, core_values, io_values, sessions
+from .store import Reader, _entries, _resolve, core_values, io_values, sessions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -45,28 +44,16 @@ def positions(
             continue
         try:
             with Reader(root, run.name) as reader:
-                head = reader.h.snapshot(committed=True)
-                state = _state(head, reader.session)
-                entries = _entries(head, state)
-                bounds = [b.first for b in state.buckets]
-                # The session also changes on pause, stop and disconnect. Only
-                # publications change its sample version. Ignore the initial 0.
-                key = PropertyKey(reader.session, "version", None)
-                for cursor in head.iterator_for({key}):
+
+                def check() -> None:
                     if stop.is_set():
-                        return [], skipped, ages
-                    i = bisect_right(bounds, cursor.change) - 1
-                    if i < 0 or (
-                        state.directory and state.buckets[i].entry not in entries
-                    ):
-                        continue
-                    received = (
-                        cursor.get_instance(reader.session)
-                        .get_property_or("received")
-                        .value
-                    )
-                    if not run.machine.age or time.time() - received < run.machine.age:
-                        points.append((received, run.name, cursor.change))
+                        raise CancelledError
+
+                for point in reader.sample_positions(check):
+                    if not run.machine.age or time.time() - point[0] < run.machine.age:
+                        points.append(point)
+        except CancelledError:
+            return [], skipped, ages
         except READ_ERRORS:
             skipped = True
     return points, skipped, ages
@@ -90,7 +77,7 @@ def system_values(
         try:
             with Reader(root, name) as reader:
                 head = reader.h.snapshot(committed=True)
-                state = _state(head, reader.session)
+                state = reader.state_at(head)
                 entries = _entries(head, state)
                 bounds = [b.first for b in state.buckets]
                 child = None
@@ -101,15 +88,15 @@ def system_values(
                     index = bisect_right(bounds, version) - 1
                     if index < 0 or version > state.version:
                         continue
-                    cursor = head.at(version)
                     if state.directory:
                         bucket = state.buckets[index]
-                        if bucket.entry not in entries:
+                        if bucket.entry not in entries or (
+                            bucket.last and version > bucket.last
+                        ):
                             continue
                         if child is None or child.get_id() != bucket.handle:
                             child = _resolve(reader.h, bucket.handle)
-                        session = cursor.get_instance(reader.session)
-                        change = session.get_property_or("child_change").value
+                        change = reader.change_at(head, bucket, version)
                         fixed, key = child.at(change), bucket.sample
                     else:
                         fixed, key, _ = reader._snapshot(head, state, version)

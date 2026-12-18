@@ -13,24 +13,19 @@ import msgspec
 from gyldan_core import HandleEnum
 from gyldan_shared import Catalog
 
+from . import directory
 from .model import Batch, reduce_batch
 from .recording_schema import (
-    MACHINE_FIELDS,
-    SAMPLE_FIELDS,
-    SESSION_FIELDS,
+    DATABASE,
     Bucket,
     Machine,
     Publication,
     State,
     _publications,
     _resolve,
-    _session_values,
-    _state,
-    create_database,
     encode,
 )
 from .records import (
-    define_processes,
     set_changes,
     write_namespaces,
     write_rows,
@@ -47,10 +42,9 @@ if TYPE_CHECKING:
 class Recorder(AbstractContextManager["Recorder"]):
     def __init__(self, root: Path, machine: Machine) -> None:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.name = f"gadren-{time.time_ns()}-{uuid.uuid4().hex[:8]}"
+        self.name = f"gadren-{time.time_ns()}-{uuid.uuid4().hex[:8]}-run"
         self.catalog = Catalog(root)
-        self.db = create_database(self.catalog, self.name)
-        self.h = self.db.get_handle("main")
+        self.db = directory.database(self.catalog)
         self.machine = machine
         self.state = State()
         self.current: Snapshot | None = None
@@ -62,27 +56,19 @@ class Recorder(AbstractContextManager["Recorder"]):
         self.boot = ""
         self.sample_fields: Fields = {}
         self.data: CoreHandle | None = None
-        # Keep all concepts and the live directory on main. Each time
-        # bucket inherits them while owning its own sample and process data.
-        with self.h.transaction():
-            self.h.define_concept("Sample", SAMPLE_FIELDS)
-            define_processes(self.h)
-            self.h.define_concept("Machine", MACHINE_FIELDS)
-            self.h.define_concept("Session", SESSION_FIELDS)
-            self.h.install_folders()
-            self.h.define_concept(
-                "Bucket",
-                {"handle_id": "string", "start": "number", "first": "number"},
-                extends=("FolderEntry",),
+        try:
+            self.h = directory.acquire(self.db.get_handle)
+            self.machine_id, self.session = directory.register(
+                self.h, self.name, machine, self.state
             )
-            self.state.directory = self.h.create_record("Folder", {"name": "History"})
-            self.machine_id = self.h.create_record(
-                "Machine", msgspec.to_builtins(machine)
-            )
-            self.session = self.h.create_record("Session", _session_values(self.state))
+        except BaseException:
+            self.db.close()
+            raise
 
     def configure(self, machine: Machine) -> None:
-        with self.h.transaction():
+        if machine.host != self.machine.host:
+            raise ValueError("cannot change a recording's machine")
+        with directory.editing(self.h):
             set_changes(
                 self.h,
                 self.machine_id,
@@ -97,13 +83,26 @@ class Recorder(AbstractContextManager["Recorder"]):
         proposed = msgspec.structs.replace(self.state, status=status)
         if status == "stopped":
             proposed.stopped = time.time()
-        with self.h.transaction():
-            set_changes(
-                self.h,
-                self.session,
-                _session_values(self.state),
-                _session_values(proposed),
+        if self.data is None or not self.state.buckets:
+            with directory.editing(self.h):
+                self.h.set(self.session, "status", proposed.status)
+                self.h.set(self.session, "stopped", proposed.stopped)
+        else:
+            # Rotation may have stopped after creating an unpublished child.
+            # Only the last published overlay owns the current session.
+            bucket = self.state.buckets[-1]
+            current = (
+                self.data
+                if self.data.get_id() == bucket.handle
+                else _resolve(self.h, bucket.handle)
             )
+            with current.transaction():
+                set_changes(
+                    current,
+                    bucket.cursor,
+                    directory.progress(self.state),
+                    directory.progress(proposed),
+                )
         self.state = proposed
 
     def _publish(self, payload: Publication, state: State) -> None:
@@ -159,35 +158,32 @@ class Recorder(AbstractContextManager["Recorder"]):
                 for index, value in enumerate(cores):
                     if index >= len(prior) or prior[index] != value:
                         self.data.set(bucket.sample, "cpu_per_core", value, key=index)
-        # Publish the exact child version only after its data is durable.
-        with self.h.transaction():
-            if rotate:
-                label = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(bucket.start))
-                bucket.entry = self.h.create_record(
-                    "Bucket",
-                    {
-                        "name": f"{label} · {bucket.first}",
-                        "start": bucket.start,
-                        "first": bucket.first,
-                        "handle_id": bucket.handle,
-                    },
-                )
-                self.h.add_to_folder(state.directory, bucket.entry)
-                retained = {b.entry for b in state.buckets}
-                for old in self.state.buckets:
-                    if old.entry not in retained:
-                        self.h.remove_from_folder(state.directory, old.entry)
-            set_changes(
-                self.h,
-                self.session,
-                _session_values(self.state),
-                _session_values(state),
-            )
+                if rotate:
+                    bucket.cursor = self.data.create_record(
+                        "Session",
+                        {
+                            "recording": {"$ref": self.session},
+                            **directory.progress(state),
+                        },
+                    )
+                else:
+                    set_changes(
+                        self.data,
+                        bucket.cursor,
+                        directory.progress(self.state),
+                        directory.progress(state),
+                    )
+        # A new baseline is durable before the folder exposes it. Routine
+        # samples and their cursor are already one atomic overlay commit.
+        directory.publish(self.h, self.session, self.state, state)
 
     def _commit(self, payload: Publication, state: State) -> None:
         bucket = state.buckets[-1]
-        if bucket.first == state.version:
-            self.data = self.h.create_handle(HandleEnum.OVERLAY)
+        rotate = bucket.first == state.version
+        if rotate:
+            self.data = directory.acquire(
+                lambda: self.h.create_handle(HandleEnum.OVERLAY)
+            )
             bucket.handle = self.data.get_id()
         assert self.data is not None
         state.child_change = self.data.change + 1
@@ -195,31 +191,32 @@ class Recorder(AbstractContextManager["Recorder"]):
             try:
                 self._publish(payload, state)
                 return
-            except Exception:  # noqa: BLE001 - either publication can lose its reply
+            except Exception as error:  # Either commit may have lost its reply.
                 self.db.close()
-                self.db = self.catalog.open(name=self.name)
-                self.h = self.db.get_handle("main")
+                self.db = directory.acquire(lambda: self.catalog.open(name=DATABASE))
+                self.h = directory.acquire(self.db.get_handle)
                 self.data = _resolve(self.h, bucket.handle)
-                cursor = _state(self.h.snapshot(committed=True), self.session)
-                written = self.data.change == state.child_change
-                if written:
-                    token = self.data.record(bucket.sample)["properties"].get(
-                        "commit_id"
-                    )
+                fixed = self.data.snapshot(committed=True)
+                if fixed.change == state.child_change:
+                    token = fixed.record(bucket.sample)["properties"].get("commit_id")
                     if token != payload.fields["commit_id"] or payload.staged is None:
-                        raise RuntimeError("inconsistent bucket publication") from None
-                    if cursor == state:
+                        raise RuntimeError("inconsistent bucket publication") from error
+                    head = self.h.snapshot(committed=True)
+                    found = directory.directory_state(head, self.session).buckets
+                    handles = [b.handle for b in found]
+                    if handles == [b.handle for b in state.buckets]:
+                        bucket.entry = found[-1].entry
                         return
-                if (
-                    cursor != self.state
-                    or self.h.change + 1 != state.version
-                    or self.data.change
-                    not in (state.child_change - 1, state.child_change)
-                    or attempt == 2
-                ):
+                    if handles != [b.handle for b in self.state.buckets]:
+                        raise RuntimeError(
+                            "recording directory changed unexpectedly"
+                        ) from error
+                elif fixed.change != state.child_change - 1:
                     raise RuntimeError(
                         "storage cursor unavailable or inconsistent"
-                    ) from None
+                    ) from error
+                if attempt == 2:
+                    raise
                 time.sleep(0.05 * (2**attempt))
 
     def append(self, batch: Batch, boot: str, received: float | None = None) -> None:
@@ -241,7 +238,18 @@ class Recorder(AbstractContextManager["Recorder"]):
         buckets = state.buckets
         gap = fresh and bool(state.version)
         rotate = not buckets or start != buckets[-1].start
-        version = self.h.change + 1
+        # Each independent child needs a baseline, including boundary exits. This estimate is never persisted as a blob.
+        charge = len(encode(current if rotate or fresh else batch))
+        if not rotate and m.size and buckets[-1].size + charge > m.size:
+            rotate = True
+            charge = len(encode(current))
+        # Logical positions are local to this recording. Status-only commits
+        # leave holes, so history follows Sample.previous across them.
+        if rotate:
+            version = self.state.version + 1
+        else:
+            assert self.data is not None
+            version = buckets[-1].first + self.data.change
         payload = Publication(
             batch,
             current,
@@ -263,11 +271,6 @@ class Recorder(AbstractContextManager["Recorder"]):
                 "commit_id": uuid.uuid4().hex,
             },
         )
-        # Each independent child needs a baseline, including boundary exits. This estimate is never persisted as a blob.
-        charge = len(encode(current if rotate or fresh else batch))
-        if not rotate and m.size and buckets[-1].size + charge > m.size:
-            rotate = True
-            charge = len(encode(current))
         if rotate:
             if old and batch.exits:
                 charge += len(encode([old.rows[pid] for pid, _ in batch.exits]))

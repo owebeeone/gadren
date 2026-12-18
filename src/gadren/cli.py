@@ -136,7 +136,7 @@ def main() -> int:
         from .store import Reader
 
         with Reader(root, args.from_session) as reader:
-            saved = reader.read().machine
+            saved, _ = reader.metadata()
         if saved.host:
             args.ssh = destination(saved.host)
             args.environment = saved.environment

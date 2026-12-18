@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from itertools import groupby
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from pyrolyze.api import keyed, pyrolyze, use_effect, use_memo
 from pyrolyze.motion import Motion
@@ -114,6 +114,17 @@ def FormControl(owner: Page, item: Item, a: Appearance) -> None:
         )
     elif item.kind in ("button", "primary"):
         ActionButton(owner, item, a, font)
+    elif item.kind == "machine-picker":
+        labels, current = cast(tuple[tuple[str, ...], int], item.value)
+        Q.CQComboBox(
+            items=labels,
+            currentIndex=current,
+            objectName=item.id,
+            accessibleName=item.label,
+            styleSheet=selector_style(a),
+            minimumWidth=1,
+            on_activated=lambda index: owner.invoke(item, index),
+        )
     elif item.kind == "time-range":
         TimeRangeSelector(owner, item.value, selector_style(a))
     elif item.kind == "chart":
@@ -131,6 +142,12 @@ def FormControl(owner: Page, item: Item, a: Appearance) -> None:
             minimumWidth=1,
             alignment=align | Qt.AlignmentFlag.AlignVCenter,
             textFormat=Qt.TextFormat.PlainText,
+            textInteractionFlags=(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+                | Qt.TextInteractionFlag.TextSelectableByKeyboard
+                if item.kind == "selectable"
+                else Qt.TextInteractionFlag.LinksAccessibleByMouse
+            ),
             wordWrap=not item.row,
             accessibleName=item.label,
             styleSheet=f"color:{ink};font-size:{size}px;font-weight:{weight};",

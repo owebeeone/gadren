@@ -214,20 +214,23 @@ clock. Letters denote birth tokens.
 | Concept and key | Contents |
 | --- | --- |
 | `Machine(machineId)` | Local or SSH destination, install environment, collector version, monitoring parameters and retention settings. SSH owns credentials. |
-| `Session(sessionId)` | Machine ID, owner, start/stop status and active epoch. Keep configuration and durable session identity outside expiring samples. |
+| `Recording(name)` | Reference to the machine settings for this run, start time, machine folder and latest published handle. |
+| `Session(bucket)` | Recording reference, status, active epoch, sequence, gap count, logical charge and last committed sample cursor. |
 | `Bucket(sessionId, start, generation)` | Time range, storage locator, visibility, accounted size, format and last committed batch cursor. |
 | `Sample(bucket, epoch, seq)` | Source and receipt times, system totals, availability and process change set. |
 | `ProcessState(bucket, identity)` | Current row, observation times, metrics, availability and end evidence. Store a baseline plus changes for historical reconstruction. |
 | `Detail(bucket, identity, revision)` | Protected field values, key identifier and observation time. References stay within the bucket. |
 | `Gap(sessionId, start)` | Missing interval, reason and optional recovery boundary. Carry an overlapping gap into the retained range. |
 
-Use one overlay handle per bucket, directly under main. Commit a sample and its state changes
-in the child, then publish its exact child version in the main directory. Use one writer at
-a time per unit. Independent units may write concurrently. Retry busy
-transactions within bounds. For uncertain commits, reopen and reconcile the
-durable cursor and batch identity before retrying. Never apply a patch twice.
-Keep a session watermark outside expiring data. After a crash start a new
-epoch and expose any gap.
+New runs share one database in a catalog. The local machine and each SSH
+destination have distinct folders. Each recording keeps its own configuration
+snapshot, retention policy and sequence of buckets. Each bucket has a direct
+overlay on Main. Commit sample data and its session cursor together on the
+overlay. Main only needs a writer for directory and configuration changes.
+Use one writer at a time per unit. Independent units may write concurrently.
+Retry busy acquisitions within bounds. Reconcile uncertain commits against
+the durable sample token and directory before retrying. A restart creates a
+new recording. Earlier recordings remain readable.
 
 ### Encrypt before writing
 
@@ -275,28 +278,34 @@ unsatisfied policy and pause recording with a visible gap rather than deleting
 the live baseline and continuing its deltas. Never delete database files
 behind Gyldan.
 
-**Required physical layout.** Commit all concepts, including folder support,
-and the Machine, Session and History records on main before creating the first
-bucket. Each bucket overlays main directly. It sees current directory changes
-and holds its own sample data. A pinned snapshot retains the parent version
-at the time of capture. In the child, commit Sample, Process and
-ProcessMetrics together. Materialise initial values and boundary exits
-without referencing earlier buckets. A new bucket has new record identities.
-Use the source boot, PID and birth token for continuity.
+**Required physical layout.** Commit the schema, including folder support,
+and the Machine, Recording and machine folder on Main before creating the
+first bucket. Each overlay sees the current directory while a pinned
+snapshot retains the parent version at capture. Commit Session, Sample,
+Process and ProcessMetrics together in the child. Materialise initial values
+and boundary exits without referencing earlier buckets. A new bucket has new
+record identities. Use the source boot, PID and birth token for continuity.
 
-Publish a named Bucket folder entry with the handle ID and the exact Session
-cursor on main. The live query observes Session and Folder together because
-the current provider can enumerate descendants but cannot subscribe to a
-child by UUID. The main commit number orders the timeline. A reader resolves
-a published cursor to a child and local change number, checking present-day
-folder membership before historical reads. A lost response is reconciled
-against the child commit token and main cursor. An unpublished child remains
-invisible to Gadren after interruption. A restarted monitor creates a new
-session. Orphan reclamation remains pending.
+Publish the named Bucket entry only after the baseline commits. It identifies
+the recording, handle, child sample and cursor. Each subsequent sample
+advances only the child until rotation or expiry. Positions are local to a
+recording. Add the child change number minus one to the bucket's first
+position. Follow Sample.previous to skip status-only transactions. Use the
+Session.version change index in each visible child for the slider and order
+runs by receipt time, recording name and position.
+
+Gyldan Shared opens change subscriptions by name and finds child overlays
+by traversal. Gadren uses Gyldan's change monitor on a separate read session
+to watch the retained handle list and active child's change number. A
+directory notification wakes the monitor and the periodic check covers
+missed events. The reader checks current folder membership before opening
+history. A lost reply is reconciled against the sample commit token and
+the recording's own entries, independent of other writers. An unpublished
+child stays invisible to Gadren. Orphan reclamation remains pending.
 
 At rotation, withdraw expired entries in the same main transaction that
 publishes the replacement. Release stale child references after delivery.
-Existing immutable snapshots remain valid. The root retains session and
+Existing immutable snapshots remain valid. The root retains recording and
 directory history even when bucket payloads can eventually be freed.
 
 **Proposed Gyldan retirement protocol.** Persist a retiring state and reject

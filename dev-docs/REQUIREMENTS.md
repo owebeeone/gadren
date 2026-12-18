@@ -110,9 +110,11 @@ oldest buckets first whenever either configured bound requires it. Track
 logical expiry separately from physical disk usage. New queries must exclude
 expired data while existing readers remain safe.
 
-**Required storage layout.** Commit the full schema on main before creating
-the first bucket. Give each bucket its own overlay directly under main.
-The current History folder must be queryable from each overlay.
+**Required storage layout.** Share one database across new recordings.
+Commit the full schema on Main before creating the first bucket. Give each
+machine a named history folder and each bucket its own overlay directly
+under Main. The current directory must be queryable from each overlay.
+Commit recording progress with the sample in the active overlay.
 A retained bucket must survive
 removal of every earlier bucket. Publish its handle ID in the live directory
 after the baseline commits. Readers must be able to navigate across buckets,

@@ -8,17 +8,21 @@ from contextlib import AbstractContextManager, aclosing
 from typing import TYPE_CHECKING
 
 import msgspec
-from gyldan_core import graph
+from gyldan_core import PropertyKey, graph
 from gyldan_shared import Catalog
 
+from .directory import acquire, directory_state
 from .model import Snapshot
 from .recording_schema import (
+    DATABASE,
+    State,
     View,
     _entries,
     _publications,
     _resolve,
     _state,
     core_values,
+    database_name,
     io_values,
     machine_record,
 )
@@ -29,14 +33,14 @@ from .records import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Iterator
     from pathlib import Path
 
     from gyldan_shared import CoreHandle
 
     from ._types import Check, Fields, Point, TrendPoint
     from .model import Row
-    from .recording_schema import Bucket, Machine, State
+    from .recording_schema import Bucket, Machine
 
 
 class Reader(AbstractContextManager["Reader"]):
@@ -46,21 +50,119 @@ class Reader(AbstractContextManager["Reader"]):
         self.charts = charts
         self.name = name
         self.catalog = Catalog(root)
-        self.db = self.catalog.open(name=name, read_only=True)
-        self.h = self.db.get_handle("main")
-        self.session = self.h.records("Session")[0]["id"]
+        database = database_name(name)
+        self.shared = database == DATABASE
+        self.db = acquire(lambda: self.catalog.open(name=database, read_only=True))
+        try:
+            self.h = acquire(self.db.get_handle)
+            self.session, self.machine_id = self._identities()
+        except BaseException:
+            self.db.close()
+            raise
+        self._directory: State | None = None
+        self._revision = -1
+        self._tip: CoreHandle | None = None
+        self._committed: CoreHandle | None = None
         self.data: CoreHandle | None = None
         self.cached_handle: str | None = None
         self.sample: str | None = None
-        self.machine_id = self.h.records("Machine")[0]["id"]
         self.processes = ProcessView()
         self.cached: View | None = None
 
+    def _identities(self) -> tuple[str, str]:
+        if not self.shared:
+            return self.h.records("Session")[0]["id"], self.h.records("Machine")[0][
+                "id"
+            ]
+        for run in self.h.records("Recording"):
+            if run["properties"]["name"] == self.name:
+                return run["id"], run["properties"]["machine"]["$ref"]
+        raise ValueError("unknown recording")
+
+    def _manifest(self, head: CoreHandle) -> State:
+        if self._directory is None or self._revision != head.change:
+            state = directory_state(head, self.session)
+            if state.buckets:
+                active = state.buckets[-1].handle
+                if self._tip is None or self._tip.get_id() != active:
+                    self._tip = _resolve(self.h, active)
+            else:
+                self._tip = None
+            self._directory = state
+            self._revision = head.change
+        return self._directory
+
+    def state_at(self, head: CoreHandle) -> State:
+        if not self.shared:
+            return _state(head, self.session)
+        state = self._manifest(head)
+        if self._tip is None:
+            self._committed = None
+            return state
+        bucket = state.buckets[-1]
+        self._committed = self._tip.snapshot(committed=True)
+        fields = self._committed.record(bucket.cursor)["properties"]
+        if fields.pop("recording")["$ref"] != self.session:
+            raise ValueError("mismatched recording cursor")
+        if bucket.last:
+            # If the active entry was withdrawn, the last sealed bucket
+            # remains browseable but cannot become live again.
+            fields["status"] = "retired"
+        newest = msgspec.structs.replace(bucket, size=fields.pop("active_bytes"))
+        return State(buckets=[*state.buckets[:-1], newest], **fields)
+
     def metadata(self) -> tuple[Machine, State]:
         head = self.h.snapshot(committed=True)
-        state = _state(head, self.session)
-        machine = machine_record(head, self.machine_id)
-        return machine, state
+        return machine_record(head, self.machine_id), self.state_at(head)
+
+    def sample_positions(self, stop: Check) -> Iterator[Point]:
+        """Read only published version changes, skipping status-only transactions."""
+        head = self.h.snapshot(committed=True)
+        state = self.state_at(head)
+        if self.shared:
+            # Traversal enumerates every sibling. Resolve this recording's
+            # handles once per index scan, then release them as we go.
+            retained = {b.handle for b in state.buckets}
+            children = {
+                h.get_id(): h for h in self.h.iterator() if h.get_id() in retained
+            }
+            for bucket in state.buckets:
+                stop()
+                child = children.pop(bucket.handle)
+                key = PropertyKey(bucket.cursor, "version", None)
+                for cursor in child.snapshot(committed=True).iterator_for({key}):
+                    stop()
+                    version = bucket.first + cursor.change - 1
+                    if version <= state.version:
+                        stamp = (
+                            cursor.get_instance(bucket.cursor)
+                            .get_property_or("received")
+                            .value
+                        )
+                        yield stamp, self.name, version
+        else:
+            entries = _entries(head, state)
+            for cursor in head.iterator_for(
+                {PropertyKey(self.session, "version", None)}
+            ):
+                stop()
+                found = next(
+                    (b for b in reversed(state.buckets) if b.first <= cursor.change),
+                    None,
+                )
+                if found and (not state.directory or found.entry in entries):
+                    stamp = (
+                        cursor.get_instance(self.session)
+                        .get_property_or("received")
+                        .value
+                    )
+                    yield stamp, self.name, cursor.change
+
+    def change_at(self, head: CoreHandle, bucket: Bucket, version: int) -> int:
+        if self.shared:
+            return version - bucket.first + 1
+        session = head.at(version).get_instance(self.session)
+        return int(session.get_property_or("child_change").value)
 
     def before(
         self,
@@ -82,9 +184,18 @@ class Reader(AbstractContextManager["Reader"]):
             return self.read(at=state.version, now=now, history=history, check=check)
         while low <= high:
             mid = (low + high) // 2
-            candidate = _state(self.h.at(mid), self.session)
-            if (candidate.received, self.name, candidate.version) < cursor:
-                version = candidate.version
+            if self.shared:
+                bucket = next(b for b in reversed(state.buckets) if b.first <= mid)
+                child = _resolve(self.h, bucket.handle)
+                # A withdrawn middle bucket can leave a hole in the search.
+                change = min(child.change, mid - bucket.first + 1)
+                props = child.at(change).record(bucket.cursor)["properties"]
+                received, number = props["received"], props["version"]
+            else:
+                candidate = _state(self.h.at(mid), self.session)
+                received, number = candidate.received, candidate.version
+            if (received, self.name, number) < cursor:
+                version = number
                 low = mid + 1
             else:
                 high = mid - 1
@@ -98,7 +209,29 @@ class Reader(AbstractContextManager["Reader"]):
     def _snapshot(
         self, head: CoreHandle, state: State, version: int
     ) -> tuple[CoreHandle, str, str]:
-        # Resolve the cursor from main, never from a child's unpublished tip.
+        if self.shared:
+            bucket = next(b for b in reversed(state.buckets) if b.first <= version)
+            if self.data is None or self.data.get_id() != bucket.handle:
+                self.data = (
+                    self._tip
+                    if bucket is state.buckets[-1]
+                    else _resolve(self.h, bucket.handle)
+                )
+            assert self.data is not None
+            if version == state.version:
+                # The cursor and rows came from one snapshot. Status-only
+                # commits leave the last sample and its process rows intact.
+                assert self._committed is not None
+                return self._committed, bucket.sample, bucket.handle
+            change = self.change_at(head, bucket, version)
+            fixed = self.data.at(change)
+            if (
+                fixed.get_instance(bucket.cursor).get_property_or("version").value
+                != version
+            ):
+                raise ValueError("unknown sample cursor")
+            return fixed, bucket.sample, bucket.handle
+        # Older recordings published each sample on Main.
         if not state.directory:
             if self.sample is None:
                 self.sample = head.records("Sample")[0]["id"]
@@ -161,7 +294,11 @@ class Reader(AbstractContextManager["Reader"]):
         while previous and len(points) < 60:
             check()
             bucket = bucket_at(previous)
-            if bucket is None or bucket.handle not in handles:
+            if (
+                bucket is None
+                or bucket.handle not in handles
+                or (bucket.last and previous > bucket.last)
+            ):
                 break
             if reuse is not None and previous in cache:
                 for prior in reversed(reuse.trend):
@@ -171,21 +308,16 @@ class Reader(AbstractContextManager["Reader"]):
                     if (
                         not bucket
                         or bucket.handle not in handles
+                        or (bucket.last and prior[0] > bucket.last)
                         or prior[1] <= cutoff
                         or len(points) == 60
                     ):
                         break
                     points.append(prior)
                 break
-            # Only follow published main cursors. A child can contain a newer
-            # unannounced write and its change numbers are local to that child.
-            cursor = head.at(previous)
-            session = cursor.get_instance(self.session)
-            if session.get_property_or("version").value != previous:
-                break
             if child is None or child.get_id() != bucket.handle:
                 child = _resolve(self.h, bucket.handle)
-            change = session.get_property_or("child_change").value
+            change = self.change_at(head, bucket, previous)
             sample = child.at(change).get_instance(bucket.sample)
             stamp = sample.get_property_or("received").value
             if stamp <= cutoff:
@@ -218,7 +350,7 @@ class Reader(AbstractContextManager["Reader"]):
     ) -> View:
         now = time.time() if now is None else now
         head = self.h.snapshot(committed=True)
-        state = _state(head, self.session)
+        state = self.state_at(head)
         m = machine_record(head, self.machine_id)
         entries = _entries(head, state)
         visible = [
@@ -252,7 +384,11 @@ class Reader(AbstractContextManager["Reader"]):
             bucket = next(
                 (b for b in reversed(state.buckets) if b.first <= version), None
             )
-            if bucket is None or bucket.handle not in current_handles:
+            if (
+                bucket is None
+                or bucket.handle not in current_handles
+                or (bucket.last and version > bucket.last)
+            ):
                 return empty
             fixed, sample_id, handle_id = self._snapshot(head, state, version)
             if step < offset:
@@ -344,6 +480,13 @@ class Reader(AbstractContextManager["Reader"]):
         return result
 
     async def watch(self) -> AsyncGenerator[View, None]:
+        if self.shared:
+            from .recording_changes import changes_for
+
+            with changes_for(self.catalog, self.session) as changes:
+                async for _ in changes:
+                    yield self.read()
+            return
         rules = [graph.Rule("session", graph.Scan("Session"))]
         if self.metadata()[1].directory:
             rules.append(graph.Rule("directory", graph.Scan("Folder")))
@@ -362,13 +505,16 @@ class Reader(AbstractContextManager["Reader"]):
 def usage(root: Path, name: str) -> str:
     """Report retained payload separately from the current filesystem footprint."""
     with Reader(root, name) as reader:
-        view = reader.read()
-    files = [f.stat() for f in (root / ".gyldan").glob(name + ".*") if f.is_file()]
+        view = reader.read(system_only=True)
+    label = DATABASE if reader.shared else name
+    files = [f.stat() for f in (root / ".gyldan").glob(label + ".*") if f.is_file()]
     allocated: int | str = "unknown"
     if sys.platform != "win32":
         if files and hasattr(files[0], "st_blocks"):
             allocated = sum(s.st_blocks * 512 for s in files)
+    scope = "database_" if reader.shared else ""
     return (
         f"host={view.machine.host or 'local'} status={view.status} "
-        f"retained={view.logical} files={sum(s.st_size for s in files)} allocated={allocated}"
+        f"retained={view.logical} database={label} "
+        f"{scope}files={sum(s.st_size for s in files)} {scope}allocated={allocated}"
     )

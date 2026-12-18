@@ -7,13 +7,14 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import msgspec
 
-from .store import Machine, Reader, State, fresh, sessions
+from .store import Machine, Reader, State, View, fresh, sessions
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
     from ._types import Check, Point, SearchResult
-    from .recording_schema import View
+    from .live import Live
     from .records import HistoryRows
 
 READ_ERRORS = (
@@ -26,10 +27,19 @@ READ_ERRORS = (
 )
 
 
+class LiveStatus(NamedTuple):
+    """Only keep the cursor fields needed by the picker, never the process rows."""
+
+    status: str
+    version: int
+    received: float
+    started: float = 0
+
+
 class Recording(NamedTuple):
     name: str
     machine: Machine
-    state: State
+    state: State | LiveStatus
 
     def live(self, now: float) -> bool:
         return bool(self.state.version) and fresh(
@@ -50,11 +60,28 @@ class Recording(NamedTuple):
         )
 
 
-def inventory(root: Path) -> tuple[list[Recording], bool]:
+def inventory(
+    root: Path,
+    *,
+    feeds: Mapping[str, Live] | None = None,
+    stopped: Mapping[str, Recording] | None = None,
+) -> tuple[list[Recording], bool]:
     """Read only metadata. A damaged recording must not hide healthy peers."""
     runs = []
     unavailable = False
     for name in sessions(root):
+        # A completed recording cannot advance. Still check membership above
+        # so removed recordings disappear even while a picker remains open.
+        if stopped and name in stopped:
+            runs.append(stopped[name])
+            continue
+        feed = feeds.get(name) if feeds else None
+        if feed is not None:
+            view = feed.latest
+            if isinstance(view, View) and view.recording == name and view.live():
+                status = LiveStatus(view.status, view.version, view.received)
+                runs.append(Recording(name, view.machine, status))
+                continue
         try:
             with Reader(root, name) as reader:
                 runs.append(Recording(name, *reader.metadata()))

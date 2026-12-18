@@ -60,7 +60,7 @@ def rate(previous: Fields | None, current: Fields | None, key: str) -> float | N
     return (b - a) * 1e9 / elapsed
 
 
-from .store import Reader, _entries, _resolve, _state
+from .store import Reader, _entries, _resolve
 
 
 def _matches(
@@ -111,7 +111,7 @@ def read_usage(
     result: Usage = dict.fromkeys(points)
     with Reader(root, recording) as reader:
         head = reader.h.snapshot(committed=True)
-        state = _state(head, reader.session)
+        state = reader.state_at(head)
         entries = _entries(head, state)
         handles = {b.handle for b in state.buckets if b.entry in entries}
         child = None
@@ -123,15 +123,18 @@ def read_usage(
             bucket = next(
                 (b for b in reversed(state.buckets) if b.first <= version), None
             )
-            if not bucket or bucket.handle not in handles:
+            if (
+                not bucket
+                or bucket.handle not in handles
+                or (bucket.last and version > bucket.last)
+            ):
                 continue
             # Match Reader._trend. Use the published change, never an open
             # child's current tip, which may include an unpublished sample.
             switched = child is None or child.get_id() != bucket.handle
             if not switched and not ids:
                 continue
-            session = head.at(version).get_instance(reader.session)
-            change = session.get_property_or("child_change").value
+            change = reader.change_at(head, bucket, version)
             if switched:
                 child = _resolve(reader.h, bucket.handle)
             assert child is not None

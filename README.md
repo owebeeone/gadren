@@ -55,6 +55,10 @@ script in the environment's Scripts directory.
   filter, sort order, history position and scrollbar. Drag tabs to detach
   or dock them. Choose **Gadren → Settings** to change the theme or zoom.
   Gadren saves appearance changes immediately for the next desktop launch.
+- **Gadren → Configuration** shows the catalog path and database name for
+  the desktop's initial recording. Select either value to copy it. **Open in
+  Gyldan Admin** starts a separate window on that catalog. Gadren looks for
+  `gyldan-admin-gryth` and then `gyldan-admin` alongside Python or on `PATH`.
 - **System CPU** and **Memory in use** show up to 60 machine samples ending
   at the selected observation. Memory in use is total minus available
   memory. Charts restart after a recording gap.
@@ -76,11 +80,17 @@ metrics only. Leave both installation fields blank to use the remote login's
 `PATH`. For a preinstalled copy elsewhere, enter its **Remote collector path**.
 For a managed installation, enter only its environment ID.
 **Save as…** copies the settings from an earlier recording. Gadren keeps the
-profiles as Machine records in the local Gyldan catalog. SSH manages credentials.
+profiles as Connection records on Main. Existing catalogs with an older
+connection book continue to use it. SSH manages credentials.
+
+Open **Gadren → Launcher** and select a machine.
 
 1. Choose **Start monitor** to record a saved machine. This uses the existing
    collector and never installs software. Saving a profile alone makes no connection.
-2. Choose **Open process list**. Each machine appears once, with a live monitor
+2. Choose **Process List**, **CPU Cores**, **System CPU**, **Memory in use** or
+   **Graph**. Launcher selects an existing matching tab or opens one in the
+   machine's Process List column, falling back to the Launcher's column.
+   Each machine appears once, with a live monitor
    preferred over older runs. All local recordings share one timeline. Each
    distinct SSH destination has its own timeline. Use **Refresh** to pick up
    changes to the catalog or recording status.
@@ -88,8 +98,7 @@ profiles as Machine records in the local Gyldan catalog. SSH manages credentials
    a recording started here. Closing the desktop stops the monitors it owns.
 
 Edit a stopped profile or forget it without deleting recordings. In view-only
-mode the Machines panel can open recordings but cannot start monitors or edit
-profiles.
+mode Launcher can open recordings. Monitor controls and profile editing are disabled.
 
 ## Record and revisit
 
@@ -152,14 +161,25 @@ gadren monitor --metrics-only --interval 1 --bucket 3600 --max-age 86400 --max-b
 ```
 
 Open the catalog directory in Gyldan Admin to see the native fields.
-In new recordings, **main** contains the full schema, machine, session and
-**History** folder. Each named **Bucket** entry stores the ID of an overlay
-directly under main. In **Handles → Map**, select a child to query its
-samples, processes and metrics. The same child can query **Folder** and
-**Bucket**. The entries in **History** identify the retained buckets.
-Main contains the concept definitions but no process or sample rows.
-Gadren follows the directory automatically across rotations. Older native
-single-handle recordings stay readable.
+New recordings share one **gadren** database per catalog. Its **main**
+handle owns the schema and a **Folder** per machine, labelled by SSH
+destination or **Local**. Each launch adds a **Recording** with its own
+settings and start time. Old databases remain readable alongside new
+recordings without conversion.
+
+To find the right data in Admin, select **main**, open **Folder** and
+follow an entry for the machine and time you want. Each **Bucket** links
+to its recording and lists its overlay in `handle_id`. In **Handles → Map**,
+select that child to query **Session**, **Sample**, **Process** and
+**ProcessMetrics**. A recording's `latest_handle` identifies its most
+recently published bucket. Check **Session** on that overlay for its
+current status. All overlays inherit the directory and schema from Main.
+
+Each overlay starts with a complete baseline before Main publishes the
+folder entry. Thereafter the sample, process updates and session progress
+commit together in that overlay. Independent machines can record concurrently
+without taking the Main writer lock on each sample. Gadren follows the
+directory across rotations and combines retained runs for the same host.
 
 In each bucket, each process lifetime has a **Process** record for identity, name and
 protected details, and a **ProcessMetrics** record that links back to it.
@@ -191,7 +211,9 @@ recording. **Logical expiry does not reclaim disk space.** Shared journals
 retain history. Removing a folder entry only withdraws that bucket from
 Gadren. It can still be accessed directly in Gyldan Admin. Monitor free
 space separately. `sessions --usage` reports
-estimated retained bytes, file lengths and allocated bytes where available.
+estimated retained bytes per recording. File lengths and allocated bytes
+are for the entire database. The shared database totals repeat for every
+recording in that database and should only be counted once.
 See the [record storage measurements](dev-docs/ProcessRecords.md).
 
 ## Process counters

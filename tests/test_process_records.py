@@ -190,7 +190,7 @@ def test_sibling_buckets_and_active_readers(tmp_path: Path) -> None:
                 # snapshot retains the exact directory it originally saw.
                 def directory(handle: CoreHandle) -> set[str]:
                     folder = handle.record(w.state.directory)
-                    assert folder["properties"]["name"] == "History"
+                    assert folder["properties"]["name"] == "Local"
                     return {
                         item["value"]["$ref"] for item in folder["keyed"]["entries"]
                     }

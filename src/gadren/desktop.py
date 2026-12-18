@@ -19,13 +19,23 @@ from gryth_pyrolyze import Desktop, Navigation
 from gryth_pyrolyze.components import settings_plugin
 from pyrolyze.magic_tabs import PaneGroup
 
+from .configuration import CONFIGURATION, ConfigurationPanel
+from .launcher import LAUNCHER, LauncherPanel
 from .live import Live
 from .machines import MACHINES, MachinePanel, Sources
 from .panel_state import CORES, CPU, GRAPH, INSPECT, LIST, MEMORY, WINDOWS, State
 from .process_chart import ProcessTrend
+from .recording_schema import database_name
 from .store import default_store, sessions
 from .timeline import HistoryWorker
-from .views import Machines, ProcessInspector, ProcessList, SystemGraph
+from .views import (
+    Configuration,
+    Launcher,
+    Machines,
+    ProcessInspector,
+    ProcessList,
+    SystemGraph,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -35,7 +45,7 @@ if TYPE_CHECKING:
     from grip_core.core.interfaces import Tap
     from gryth import Keys
     from gryth_pyrolyze.binding import Seed
-    from pyrolyze.magic_tabs import Applied, Rejected
+    from pyrolyze.magic_tabs import Applied, Region, Rejected
 
     from ._types import LiveUpdate, SearchResult
 
@@ -219,6 +229,23 @@ def memory_usage(keys: Keys, *, source: Live | Sources | None = None) -> Plugin:
     return _system_graph(keys, source, MEMORY, "Memory in use")
 
 
+def configuration(keys: Keys, *, source: Live) -> Plugin:
+    def taps(seed: Seed) -> tuple[Tap, ...]:
+        panel = ConfigurationPanel(source.root.resolve(), database_name(source.name))
+        return (atom(seed.keys.key(CONFIGURATION), initial=panel),)
+
+    tool = Tool("Configuration", views={"qt6": Configuration}, tab_taps=taps)
+    return Plugin(keys.plugin(CONFIGURATION), tools={CONFIGURATION: tool})
+
+
+def launcher(keys: Keys, *, sources: Sources) -> Plugin:
+    def taps(seed: Seed) -> tuple[Tap, ...]:
+        return (atom(seed.keys.key(LAUNCHER), initial=LauncherPanel(sources)),)
+
+    tool = Tool("Launcher", views={"qt6": Launcher}, tab_taps=taps)
+    return Plugin(keys.plugin(LAUNCHER), tools={LAUNCHER: tool})
+
+
 def machines(keys: Keys, *, sources: Sources) -> Plugin:
     def taps(seed: Seed) -> tuple[Tap, ...]:
         return (atom(keys.key("gadren.machines"), initial=MachinePanel(sources)),)
@@ -228,7 +255,7 @@ def machines(keys: Keys, *, sources: Sources) -> Plugin:
 
 
 class TaskDesktop(Desktop):
-    """Open a comparison alongside a lone docked list, respecting explicit placement."""
+    """Place comparisons alongside lists and inspectors in their originating pane."""
 
     preferences = None
 
@@ -266,6 +293,12 @@ class TaskDesktop(Desktop):
                 self.error("save", "appearance")
         return accepted
 
+    def _pane_for(self, tab_id: int) -> Region | None:
+        for pane in self.workbench.presentation.regions:
+            if any(tab.id == tab_id for tab in pane.tabs):
+                return pane
+        return None
+
     def open(
         self, link: ToolLink, *, region: str | None = None, _wired: bool = False
     ) -> Applied | Rejected:
@@ -275,13 +308,17 @@ class TaskDesktop(Desktop):
                 for tab in self.sessions.values()
                 if tab.tool_id == LIST and not tab.retired
             ]
-            if len(lists) == 1:
-                for pane in self.workbench.presentation.regions:
-                    if any(tab.id == lists[0] for tab in pane.tabs):
-                        if pane.selected != lists[0]:
-                            self.workbench.select(lists[0])
-                        region = "compare" if pane.id == "main" else "main"
-                        break
+            if len(lists) == 1 and (pane := self._pane_for(lists[0])):
+                if pane.selected != lists[0]:
+                    self.workbench.select(lists[0])
+                region = "compare" if pane.id == "main" else "main"
+        elif region is None and link.tool_id == INSPECT:
+            # Resolve at activation time because a list can move between panes.
+            origin = link.params.get("origin")
+            source = self.sessions.get(origin) if type(origin) is int else None
+            if source and source.tool_id == LIST and not source.retired:
+                if pane := self._pane_for(source.id):
+                    region = pane.id
         return super().open(link, region=region, _wired=_wired)
 
 
@@ -313,7 +350,9 @@ def mounted(
         desk.add(partial(system_cpu, source=sources))
         desk.add(partial(cpu_cores, source=sources))
         desk.add(partial(memory_usage, source=sources))
+        desk.add(partial(launcher, sources=sources))
         desk.add(partial(machines, sources=sources))
+        desk.add(partial(configuration, source=source))
         desk.add(settings_plugin)
         for factory in plugins:
             desk.add(factory)

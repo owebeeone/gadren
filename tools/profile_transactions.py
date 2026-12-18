@@ -55,7 +55,7 @@ def trial(mode: str, size: int, changes: int = 0, unknown: int = 0) -> dict[str,
                     bucket.set(recorder.active[pid].metrics, "cpu", float(i % 2))
             if mode == "parent":
                 with recorder.h.transaction():
-                    recorder.h.set(recorder.session, "received", 3600.0 + i)
+                    recorder.h.set(recorder.session, "status", f"probe-{i}")
         elapsed = time.perf_counter_ns() - wall
         cpu = time.thread_time_ns() - start
         if mode == "append":

@@ -485,6 +485,30 @@ def exercise(root: Path) -> None:
             launch("Process List")
             wait_for(lambda: len(pages()) == 2 and all(p.table.data for p in pages()))
             origin = next(p for p in pages() if p.tab is not page.tab)
+
+            # Move a list out of its launch pane into a new third column.
+            launch("Process List")
+            moved = Page(list(desk.sessions.values())[-1])
+            assert moved.tab.tool_id == LIST
+            desk.workbench.split(moved.tab.id, region="compare", edge="right")
+            wait_for(lambda: len(pages()) == 3 and all(p.table.data for p in pages()))
+            regions = desk.workbench.presentation.regions
+            assert len(regions) == 3
+            assert {r.selected for r in regions} == {p.tab.id for p in pages()}
+            target = next(r.id for r in regions if r.selected == moved.tab.id)
+            cell = moved.table.visualRect(moved.table.model().index(0, 0))
+            QTest.mouseClick(
+                moved.table.viewport(), Qt.MouseButton.LeftButton, pos=cell.center()
+            )
+            detail = list(desk.sessions.values())[-1]
+            assert detail.params["origin"] == moved.tab.id
+            assert {r.id: r.selected for r in desk.workbench.presentation.regions} == {
+                r.id: detail.id if r.id == target else r.selected for r in regions
+            }
+            desk.close(detail.id)
+            desk.close(moved.tab.id)
+            wait_for(lambda: len(pages()) == 2 and all(p.table.data for p in pages()))
+
             index = next(
                 i for i, row in enumerate(origin.table.data.rows) if row.pid == 1000
             )
