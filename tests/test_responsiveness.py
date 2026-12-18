@@ -15,11 +15,13 @@ from gadren.store import Machine, Reader, Recorder
 from gadren.timeline import Timeline
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
+    from gyldan_shared import CoreHandle
     from pytest import MonkeyPatch
 
-    from gadren._types import Point
+    from gadren._types import Check, Point, RecordChange
     from gadren.process_chart import Usage
 
 
@@ -147,3 +149,129 @@ def test_directory_and_targeted_lookup(
                 assert reader.read().sample == sample
                 assert list(reader.sample_positions(lambda: None))
                 assert touched == [left.state.buckets[-1].handle]
+
+
+def test_history_worker_reader_lifetime(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    from gadren.live import Live
+    from gadren.timeline import HistoryWorker
+
+    calls: list[tuple[str, str, int]] = []
+    closed = threading.Event()
+
+    class TrackedReader(Reader):
+        def __init__(self, root: Path, name: str, *, charts: bool = False) -> None:
+            super().__init__(root, name, charts=charts)
+            calls.append(("open", name, threading.get_ident()))
+
+        def __exit__(self, *args: object) -> None:
+            super().__exit__(*args)
+            calls.append(("close", self.name, threading.get_ident()))
+            closed.set()
+
+    monkeypatch.setattr("gadren.timeline.Reader", TrackedReader)
+    with (
+        Recorder(tmp_path, Machine(bucket=2)) as rec,
+        Recorder(tmp_path, Machine()) as other,
+    ):
+        previous = None
+        for i in range(6):
+            sample = Snapshot("epoch", i, i + 1, i, 100, 50, {})
+            rec.append(difference(previous, sample), "boot", 100 + i)
+            other.append(difference(previous, sample), "boot", 100 + i)
+            previous = sample
+        source = Live(tmp_path, rec.name)
+        with Reader(tmp_path, rec.name) as live:
+            source.latest = source.timeline.last = live.read()
+        worker = HistoryWorker(source, lambda _: None)
+        worker.IDLE_SECONDS = 10.0
+
+        def seek(name: str, version: int) -> int | None:
+            worker.submit((None, name, version))
+            assert worker.pending
+            view, _ = worker.pending.result(timeout=5)
+            return view.version if view else None
+
+        try:
+            assert seek(rec.name, 5) == 5
+            assert seek(rec.name, 4) == 4
+            assert len(calls) == 1
+            owner = calls[0][2]
+            assert owner != threading.get_ident()
+            # A withdrawn bucket is invisible even before a live update
+            # invalidates the timeline's generation.
+            with rec.h.transaction():
+                rec.h.remove_from_folder(
+                    rec.state.directory, rec.state.buckets[1].entry
+                )
+            assert seek(rec.name, 3) is None
+            assert calls[-1] == ("close", rec.name, owner)
+            assert seek(rec.name, 2) == 2
+            source.timeline.close()
+            assert seek(rec.name, 1) == 1
+            assert calls[-2:] == [("close", rec.name, owner), ("open", rec.name, owner)]
+            assert seek(other.name, 1) == 1
+            assert calls[-2:] == [
+                ("close", rec.name, owner),
+                ("open", other.name, owner),
+            ]
+            closed.clear()
+            worker.IDLE_SECONDS = 0.05
+            assert seek(other.name, 2) == 2
+            assert closed.wait(3)
+            assert calls[-1] == ("close", other.name, owner)
+            worker.IDLE_SECONDS = 10.0
+            assert seek(other.name, 3) == 3
+            assert calls[-1] == ("open", other.name, owner)
+            closed.clear()
+        finally:
+            worker.close()
+            source.timeline.close()
+        assert closed.wait(3)
+        assert calls[-1] == ("close", other.name, owner)
+
+
+def test_superseded_history_read_cannot_publish(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    from concurrent.futures import CancelledError
+
+    import pytest
+
+    from gadren import records
+    from gadren.live import Live
+    from gadren.timeline import HistoryWorker
+
+    entered, resume = threading.Event(), threading.Event()
+    original = records._baseline
+
+    def pause(fixed: CoreHandle, check: Check) -> Iterator[RecordChange]:
+        entered.set()
+        assert resume.wait(5)
+        yield from original(fixed, check)
+
+    with Recorder(tmp_path, Machine()) as rec:
+        first = Snapshot("epoch", 0, 1, 0, 1, 1, {})
+        second = Snapshot("epoch", 1, 2, 0, 1, 1, {})
+        rec.append(difference(None, first), "boot")
+        rec.append(difference(first, second), "boot")
+        source = Live(tmp_path, rec.name)
+        worker = HistoryWorker(source, lambda _: None)
+        monkeypatch.setattr(records, "_baseline", pause)
+        try:
+            worker.submit((None, rec.name, 1))
+            stale = worker.pending
+            assert stale and entered.wait(5)
+            worker.submit((None, rec.name, 2))
+            resume.set()
+            with pytest.raises(CancelledError):
+                stale.result(timeout=5)
+            assert worker.pending
+            view, _ = worker.pending.result(timeout=5)
+            assert view and view.sample == second
+            assert list(source.timeline.past) == [(rec.name, 2)]
+        finally:
+            resume.set()
+            worker.close()
+            source.timeline.close()

@@ -477,6 +477,8 @@ class Timeline:
 class HistoryWorker:
     """One running request and at most one queued destination for a panel."""
 
+    IDLE_SECONDS = 1.0
+
     def __init__(
         self,
         source: Live,
@@ -493,6 +495,10 @@ class HistoryWorker:
         self.rows = HistoryRows()
         self.pending: Future[SearchResult] | None = None
         self.stop: Event | None = None
+        self._wake: Event | None = None
+        # Only the single executor thread touches the native reader.
+        self._reader: Reader | None = None
+        self._reader_generation = -1
 
     def cancel(self) -> None:
         if self.stop:
@@ -503,7 +509,22 @@ class HistoryWorker:
 
     def close(self) -> None:
         self.cancel()
-        self.pool.shutdown(wait=False, cancel_futures=True)
+        if self._wake is not None:
+            self._wake.set()
+            self._wake = None
+            self.pool.submit(self._release)
+        self.pool.shutdown(wait=False)
+
+    def _release(self) -> None:
+        reader, self._reader = self._reader, None
+        if reader is not None:
+            reader.__exit__()
+
+    def _expire(self, wake: Event) -> None:
+        # A new request interrupts this wait before queuing its read. Waiting
+        # here keeps close on the owner thread without a timer thread per step.
+        if self._reader is not None and not wake.wait(self.IDLE_SECONDS):
+            self._release()
 
     def submit(
         self, point: SeekPoint, *, debounce: bool = False, commit: str = ""
@@ -520,9 +541,13 @@ class HistoryWorker:
             self.pending = Future()
             self.pending.set_result((cached, timeline.skipped))
         else:
+            if self._wake is not None:
+                self._wake.set()
+            self._wake = threading.Event()
             self.pending = self.pool.submit(
                 self._read, self.stop, point, debounce, commit, self.generation
             )
+            self.pool.submit(self._expire, self._wake)
         self.pending.add_done_callback(self.deliver)
 
     def _read(
@@ -549,19 +574,36 @@ class HistoryWorker:
             with Reader(root, name) as primary:
                 host = primary.metadata()[0].host
         check()
-        with Reader(root, recording, charts=True) as reader:
-            if host is not None and reader.metadata()[0].host != host:
+        if self._reader is not None and (
+            self._reader.name != recording or self._reader_generation != generation
+        ):
+            self._release()
+        if self._reader is None:
+            if self._reader_generation != generation:
+                self.rows = HistoryRows()
+            self._reader = Reader(root, recording, charts=True)
+            self._reader_generation = generation
+        try:
+            # Validate a different recording before reading its process rows.
+            # read() takes fresh committed snapshots even on a retained reader.
+            if recording != name and self._reader.metadata()[0].host != host:
+                self._release()
                 return None, False
-            result = reader.read(
+            result = self._reader.read(
                 at=version, system_only=self.system_only, history=self.rows, check=check
             )
-        check()
-        if (
-            not result.sample
-            or (stamp is not None and result.received != stamp)
-            or (commit and result.commit_id != commit)
-        ):
-            return None, False
-        if not self.system_only:
-            self.source.timeline.remember(result, generation)
-        return result, self.source.timeline.skipped
+            check()
+            if (
+                not result.sample
+                or (host is not None and result.machine.host != host)
+                or (stamp is not None and result.received != stamp)
+                or (commit and result.commit_id != commit)
+            ):
+                self._release()
+                return None, False
+            if not self.system_only:
+                self.source.timeline.remember(result, generation)
+            return result, self.source.timeline.skipped
+        except BaseException:
+            self._release()
+            raise

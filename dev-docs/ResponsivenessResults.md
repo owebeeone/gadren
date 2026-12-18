@@ -84,3 +84,35 @@ In a 507-process recording the five steps took a median 441 ms with the current 
 This is a performance opportunity independent of Inspector slider snapping. Consider reusing one reader on the history worker thread during adjacent steps, closing it on inactivity, withdrawal or recording change. A process-only projection could also reduce the cost of larger jumps. Preserve retained-sample validation, shared namespace counts and identity checks. Neither optimization was applied in the slider change.
 
 The slider itself uses a background index of observation intervals. In a read-only probe with 19,875 positions for DaBeest, building the existing machine timeline from scratch took 65.8 s. Reading all intervals for a process spanning those recordings took another 7.7 s. Recent verified observations are available during indexing and the track fills by bucket. On a separate six-loop Qt replay, reopening the same Inspector still required zero additional database opens or history batches.
+
+## Retained reader in the history worker
+
+The slider checkpoint is `c8144ec`. During a burst of seeks, each panel's history worker now keeps one read-only session on its executor thread. Each uncached position still resolves a committed snapshot, directory visibility, retention and the requested sample identity. A new recording or invalidation generation requires a fresh reader. A failed or invalid read, tab close or one second of inactivity releases the session. Detached row values can still be reused after idle expiry.
+
+### Consecutive positions
+
+Both Release wheels ran on the same Mac against the same three recordings in the local catalog. Run the new harness with each package on the import path, once per recording.
+
+```sh
+python tools/benchmark_history_steps.py "$catalog" "$recording" 614 --count 30
+```
+
+The harness seeds the live context, times the first jump to version 614, follows each sample's previous link down to 584, then repeats 584. Timings run from submission through completion of the worker future. They exclude graph painting, remote collection and result hashing. Each row is one paired replay. The earlier five-step probe used a smaller catalog at a different time.
+
+| Recording | Step median before / after (ms) | Step p95 before / after (ms) | Median speedup | First jump before / after (s) |
+|---|---:|---:|---:|---:|
+| DaBeest | 1,128.78 / 148.50 | 1,216.28 / 180.58 | 7.6× | 3.54 / 3.04 |
+| Raspberry Pi | 944.70 / 65.06 | 968.01 / 67.53 | 14.5× | 1.70 / 1.64 |
+| Mac | 862.59 / 161.38 | 1,037.04 / 290.19 | 5.3× | 4.25 / 4.04 |
+
+Worker reader opens fell from 31 to one per replay. For each pair the digest matched across commit IDs, timestamps, samples including process and namespace values, exits and system trends. The repeat of the final position took under 0.03 ms in both builds. Cold jumps still need an initial process baseline. A pause longer than the idle timeout also incurs the cost of reopening the session.
+
+### Qt replay control
+
+On the same 18-overlay fixture described above, 30 repeat loops with each build used zero additional database opens and zero process history batches. Median / p95 repeated seek latency was 0.17 / 0.22 ms at the checkpoint and 0.17 / 0.21 ms with retention. Both runs used the same Qt provider. This workload exercises cached navigation and is independent of the consecutive-position improvement.
+
+### Separate follow-up for local recording
+
+During the read-only checks, the local Mac recording in this catalog had stopped at version 3,517. The last receipt was 2026-12-18 15:59:59.857 local time, before the benchmark. The status was `storage or capture failed` with one published bucket. The remote recordings continued advancing. DaBeest had two gaps and the launch log contained two timeout messages. The Pi had no reported gaps.
+
+The Mac failure left no newer local samples. Its timing suggests checking hourly rotation first, but the generic exit status in `Recorder.__exit__` does not identify the failing operation. Capture the original exception and reproduce simultaneous rotations from three writers in a temporary catalog. This did not block the fixed-position replay. No recorder or storage changes were made for this finding.
