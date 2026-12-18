@@ -191,6 +191,8 @@ class View(msgspec.Struct, frozen=True):
     floor: int = 0
     trend: tuple[tuple[int, float, float, int, int], ...] = ()
 
+    visible_entries: frozenset[str] = frozenset()
+
     def live(self, now: float | None = None) -> bool:
         now = time.time() if now is None else now
         return (
@@ -240,7 +242,10 @@ def _state(handle: CoreHandle, identity: str) -> State:
 
 
 def _resolve(root: CoreHandle, identity: str) -> CoreHandle:
-    # Shared currently resolves main by name and descendants by traversal.
+    # Current recordings publish direct Main children. An unknown UUID on
+    # a capable provider must stay an error, never trigger a tree scan.
+    if lookup := getattr(root, "child_by_id", None):
+        return lookup(identity)
     for child in root.iterator():
         if child.get_id() == identity:
             return child

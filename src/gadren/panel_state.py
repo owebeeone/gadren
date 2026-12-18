@@ -77,6 +77,11 @@ def inspect_link(
             "epoch": v.sample.epoch,
             "boot": v.boot,
             **({"history_recording": v.recording} if v.offset and v.recording else {}),
+            **(
+                {"received": float(v.received), "commit": v.commit_id}
+                if v.offset or not row.birth
+                else {}
+            ),
             "version": v.version if v.offset or not row.birth else 0,
         },
     )
@@ -125,7 +130,14 @@ class State:
     def search(self, text: str) -> None:
         self.query = text
 
-    def seek(self, version: int, recording: str | None = None) -> None:
+    def seek(
+        self,
+        version: int,
+        recording: str | None = None,
+        *,
+        received: float | None = None,
+        commit: str = "",
+    ) -> None:
         self.revealed = None
         self.notice = ""
         self.history = None
@@ -136,9 +148,13 @@ class State:
         if self.worker:
             self.worker.cancel()
             if version:
-                self.worker.submit((None, recording or self.source.name, version))
+                self.worker.submit(
+                    (received, recording or self.source.name, version), commit=commit
+                )
+                if self.worker.pending and self.worker.pending.done():
+                    self.finish(self.worker.pending)
 
-    def slide(self, tip: Point, back: int) -> None:
+    def slide(self, tip: Point, back: int, *, debounce: bool = True) -> None:
         if not back:
             self.seek(0)
             return
@@ -146,23 +162,23 @@ class State:
         if target is None:
             self.notice = "No retained sample there."
             return
-        self.jump(target)
+        self.jump(target, debounce=debounce)
 
-    def jump(self, target: Point) -> None:
+    def jump(self, target: Point, *, debounce: bool = False) -> None:
         self.revealed = None
         self.target = target
         self.notice = ""
         if self.trend:
             self.trend.cancel()
         assert self.worker is not None
-        self.worker.submit(target)
+        self.worker.submit(target, debounce=debounce)
 
     def step(self, tip: Point, direction: int) -> None:
         # Resolve from the pending destination too, so fast repeated clicks
         # advance once each while the worker is still reading the first one.
         selected = self.target or (position(self.history) if self.history else None)
         count, back = self.source.timeline.scale(tip, selected)
-        self.slide(tip, min(count, max(0, back + direction)))
+        self.slide(tip, min(count, max(0, back + direction)), debounce=False)
 
     def finish(self, future: Future[SearchResult]) -> None:
         assert self.worker is not None
@@ -174,8 +190,10 @@ class State:
         except Exception:  # noqa: BLE001 - keep the last valid selection
             self.notice = "Could not read history."
             return
-        if not past or (
-            past.machine.age and past.received + past.machine.age <= time.time()
+        if (
+            self.worker.generation != self.source.timeline.backfill.generation
+            or not past
+            or (past.machine.age and past.received + past.machine.age <= time.time())
         ):
             self.notice = "No retained sample there."
         else:
@@ -244,7 +262,12 @@ def _state(tab: Binding) -> State:
     if not s.loaded:
         s.loaded = True
         if tab.params.get("version"):
-            s.seek(tab.params["version"], tab.params.get("history_recording"))
+            s.seek(
+                tab.params["version"],
+                tab.params.get("history_recording"),
+                received=tab.params.get("received"),
+                commit=tab.params.get("commit", ""),
+            )
     return s
 
 

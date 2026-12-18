@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -12,27 +13,26 @@ from gyldan_core import PropertyType
 from pyrolyze.desktop import PanelItem as Item
 
 from . import directory
+from .catalog_index import BOOK, CatalogIndex, connections
+from .catalog_index import directory as read_index
 from .feed import Monitor
-from .history import inventory
+from .history import READ_ERRORS, LiveStatus, Recording
 from .live import Live
 from .panel_state import host_label
 from .recording_schema import DATABASE
 from .records import set_changes
 from .remote import check_source
-from .store import Catalog, Machine, sessions
+from .store import Catalog, Machine, View, sessions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
 
-    from gryth_pyrolyze.binding import Binding
+    from gryth_pyrolyze.binding import Binding, Seed
 
     from ._types import Fields
-    from .history import Recording
 
 MACHINES = "gadren.tasks.machines"
-# Existing connection books retain their keys. Fresh catalogs use Main.
-BOOK = "gadren_machines"
 
 
 def _machine(record: Fields) -> Machine | None:
@@ -50,11 +50,7 @@ def saved(root: Path) -> dict[str, Machine]:
         concept = "Machine" if source == BOOK else "Connection"
         if source == DATABASE and db.get_handle().change == 1:
             return {}
-        return {
-            record["id"]: machine
-            for record in db.get_handle().records(concept)
-            if (machine := _machine(record)) is not None
-        }
+        return connections(db.get_handle(), concept)
 
 
 def save(
@@ -107,13 +103,20 @@ class Sources:
         self.root = default.root
         self.view_only = view_only
         self.feeds = {default.name: default}
+        self.index = CatalogIndex(self.root)
+        self.lookup = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="gadren-select"
+        )
         self.owned: dict[str, Monitor] = {}
 
     def resolve(self, name: str | None) -> Live:
         if not name:
             return self.default
         if name not in self.feeds:
-            if name not in sessions(self.root):
+            data = self.index.current
+            if not (
+                data and any(run.name == name for run in data.runs)
+            ) and name not in sessions(self.root):
                 raise ValueError("Unknown recording.")
             self.feeds[name] = Live(self.root, name)
         return self.feeds[name]
@@ -131,6 +134,8 @@ class Sources:
         self.owned.pop(key).close()
 
     def close(self) -> None:
+        self.index.close()
+        self.lookup.shutdown(wait=False, cancel_futures=True)
         for monitor in self.owned.values():
             monitor.stop.set()
         for monitor in self.owned.values():
@@ -174,32 +179,66 @@ class Editor:
 
 
 class MachineDirectory:
-    def __init__(self, sources: Sources) -> None:
-        self.sources = sources
+    def __init__(
+        self,
+        sources: Sources,
+        seed: Seed | None = None,
+        redraw: Callable[[], None] | None = None,
+    ) -> None:
+        self.sources, self.seed, self.redraw = sources, seed, redraw
         self.notice = ""
         self.profiles: dict[str, Machine] = {}
         self.recordings: list[Recording] = []
-        self.refresh()
+        self.generation = 0
+        index = sources.index
+        if seed:
+            callback = seed.ui_guard(self.changed)
+            with index.lock:
+                index.listeners.add(callback)
+            seed.cleanup(self.detach, callback)
+            self.sync()
+        else:
+            self.refresh()
 
-    def refresh(self, *, reuse_stopped: bool = False) -> None:
-        stopped = (
-            {r.name: r for r in self.recordings if r.state.status == "stopped"}
-            if reuse_stopped
-            else None
-        )
-        self.notice = ""
-        self.recordings = []
-        self.profiles = {}
-        try:
-            self.profiles = saved(self.sources.root)
-            self.recordings, unavailable = inventory(
-                self.sources.root, feeds=self.sources.feeds, stopped=stopped
-            )
-            if unavailable:
-                self.notice = "Some recordings are unavailable."
-        except (OSError, RuntimeError, ValueError, KeyError, msgspec.DecodeError):
-            self.notice = "Cannot read the machine catalog."
+    def detach(self, callback: Callable[[], None]) -> None:
+        self.generation += 1
+        with self.sources.index.lock:
+            self.sources.index.listeners.discard(callback)
+
+    def changed(self) -> None:
+        self.sync()
+        if self.redraw:
+            self.redraw()
+
+    def sync(self) -> None:
+        data = self.sources.index.current
+        self.profiles = data.profiles if data else {}
+        self.notice = data.notice if data else "Loading machines…"
+        runs = {r.name: r for r in data.runs} if data else {}
+        for name, feed in self.sources.feeds.items():
+            v = feed.latest
+            if (
+                isinstance(v, View)
+                and v.recording == name
+                and (not data or name in runs)
+            ):
+                runs[name] = Recording(
+                    name, v.machine, LiveStatus(v.status, v.version, v.received)
+                )
+        self.recordings = list(runs.values())
         self.refreshed = time.time()
+
+    def refresh(self) -> None:
+        self.generation += 1
+        if self.seed:
+            self.notice = "Refreshing machines…"
+            self.sources.index.update.set()
+        else:
+            try:
+                self.sources.index.current = read_index(self.sources.root)
+                self.sync()
+            except READ_ERRORS:
+                self.notice = "Cannot read the machine catalog."
 
     def latest(self, host: str) -> Recording | None:
         return max(
@@ -242,9 +281,14 @@ def connection_info(machine: Machine) -> str:
 
 
 class MachinePanel(MachineDirectory):
-    def __init__(self, sources: Sources) -> None:
+    def __init__(
+        self,
+        sources: Sources,
+        seed: Seed | None = None,
+        redraw: Callable[[], None] | None = None,
+    ) -> None:
         self.editor: Editor | None = None
-        super().__init__(sources)
+        super().__init__(sources, seed, redraw)
 
     def edit(self, key: str = "", machine: Machine | None = None) -> None:
         self.notice = ""

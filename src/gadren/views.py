@@ -18,7 +18,7 @@ from .configuration import CONFIGURATION, configuration_form
 from .forms import FormRows, Table
 from .graph_data import graph_data
 from .graph_panel import GraphPanel
-from .launcher import LAUNCHER, launcher_form
+from .launcher import launcher_form
 from .machines import machines_form
 from .panel_state import _state
 from .process_inspector import inspector_form
@@ -126,12 +126,12 @@ def Configuration(tab: Binding) -> None:
 
 @pyrolyze
 def Launcher(tab: Binding) -> None:
-    TaskPanel(tab, launcher_form, LAUNCHER)
+    TaskPanel(tab, launcher_form, "gadren.directory")
 
 
 @pyrolyze
 def Machines(tab: Binding) -> None:
-    TaskPanel(tab, machines_form, "gadren.machines")
+    TaskPanel(tab, machines_form, "gadren.directory")
 
 
 @pyrolyze

@@ -19,7 +19,6 @@ from .recording_schema import (
     View,
     _entries,
     _publications,
-    _resolve,
     _state,
     core_values,
     database_name,
@@ -61,6 +60,9 @@ class Reader(AbstractContextManager["Reader"]):
             raise
         self._directory: State | None = None
         self._revision = -1
+        self.retained: set[str] | None = None
+        self.children: dict[str, CoreHandle] = {}
+        self.links: dict[tuple[str, str, int, int], tuple[str, ...]] = {}
         self._tip: CoreHandle | None = None
         self._committed: CoreHandle | None = None
         self.data: CoreHandle | None = None
@@ -79,13 +81,32 @@ class Reader(AbstractContextManager["Reader"]):
                 return run["id"], run["properties"]["machine"]["$ref"]
         raise ValueError("unknown recording")
 
+    def child(self, identity: str) -> CoreHandle:
+        """Keep native handles in this reader's thread and database session."""
+        if identity not in self.children:
+            if self.shared and (lookup := getattr(self.h, "child_by_id", None)):
+                self.children[identity] = lookup(identity)
+                return self.children[identity]
+            # Older providers enumerate eagerly, even for the first match.
+            # Legacy nested recordings also require traversal.
+            self.children = {
+                h.get_id(): h
+                for h in self.h.iterator()
+                if self.retained is None or h.get_id() in self.retained
+            }
+        return self.children[identity]
+
     def _manifest(self, head: CoreHandle) -> State:
         if self._directory is None or self._revision != head.change:
             state = directory_state(head, self.session)
+            retained = self.retained = {b.handle for b in state.buckets}
+            self.children = {
+                key: h for key, h in self.children.items() if key in retained
+            }
             if state.buckets:
                 active = state.buckets[-1].handle
                 if self._tip is None or self._tip.get_id() != active:
-                    self._tip = _resolve(self.h, active)
+                    self._tip = self.child(active)
             else:
                 self._tip = None
             self._directory = state
@@ -120,15 +141,9 @@ class Reader(AbstractContextManager["Reader"]):
         head = self.h.snapshot(committed=True)
         state = self.state_at(head)
         if self.shared:
-            # Traversal enumerates every sibling. Resolve this recording's
-            # handles once per index scan, then release them as we go.
-            retained = {b.handle for b in state.buckets}
-            children = {
-                h.get_id(): h for h in self.h.iterator() if h.get_id() in retained
-            }
             for bucket in state.buckets:
                 stop()
-                child = children.pop(bucket.handle)
+                child = self.child(bucket.handle)
                 key = PropertyKey(bucket.cursor, "version", None)
                 for cursor in child.snapshot(committed=True).iterator_for({key}):
                     stop()
@@ -186,7 +201,7 @@ class Reader(AbstractContextManager["Reader"]):
             mid = (low + high) // 2
             if self.shared:
                 bucket = next(b for b in reversed(state.buckets) if b.first <= mid)
-                child = _resolve(self.h, bucket.handle)
+                child = self.child(bucket.handle)
                 # A withdrawn middle bucket can leave a hole in the search.
                 change = min(child.change, mid - bucket.first + 1)
                 props = child.at(change).record(bucket.cursor)["properties"]
@@ -215,7 +230,7 @@ class Reader(AbstractContextManager["Reader"]):
                 self.data = (
                     self._tip
                     if bucket is state.buckets[-1]
-                    else _resolve(self.h, bucket.handle)
+                    else self.child(bucket.handle)
                 )
             assert self.data is not None
             if version == state.version:
@@ -250,7 +265,7 @@ class Reader(AbstractContextManager["Reader"]):
             raise ValueError("unknown sample cursor")
         bucket = cursor.buckets[-1]
         if self.data is None or self.data.get_id() != bucket.handle:
-            self.data = _resolve(self.h, bucket.handle)
+            self.data = self.child(bucket.handle)
         fixed = self.data.snapshot(committed=True)
         if fixed.change != cursor.child_change:
             fixed = self.data.at(cursor.child_change)
@@ -316,7 +331,7 @@ class Reader(AbstractContextManager["Reader"]):
                     points.append(prior)
                 break
             if child is None or child.get_id() != bucket.handle:
-                child = _resolve(self.h, bucket.handle)
+                child = self.child(bucket.handle)
             change = self.change_at(head, bucket, previous)
             sample = child.at(change).get_instance(bucket.sample)
             stamp = sample.get_property_or("received").value
@@ -474,6 +489,7 @@ class Reader(AbstractContextManager["Reader"]):
             entry["previous"],
             floor,
             trend,
+            frozenset(entries),
         )
         if not offset and at is None:
             self.cached = result

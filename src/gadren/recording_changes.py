@@ -10,7 +10,7 @@ from gyldan_core.changes import ChangeHandle, ChangeMonitor
 from gyldan_shared.changes import _DirectoryWaker
 
 from .directory import directory_state
-from .recording_schema import DATABASE, _resolve
+from .recording_schema import DATABASE, _entries, _resolve
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -34,8 +34,11 @@ def changes_for(catalog: Catalog, recording: str) -> Iterator[ChangeHandle]:
             if main.change != revision:
                 head = main.snapshot(committed=True)
                 state = directory_state(head, recording)
-                directory = tuple(b.handle for b in state.buckets)
-                child = _resolve(main, directory[-1]) if directory else None
+                directory = tuple(sorted(_entries(head, state)))
+                if not state.buckets:
+                    child = None
+                elif child is None or child.get_id() != state.buckets[-1].handle:
+                    child = _resolve(main, state.buckets[-1].handle)
                 revision = head.change
             return directory, child.change if child else revision
 

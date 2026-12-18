@@ -7,14 +7,12 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import msgspec
 
-from .store import Machine, Reader, State, View, fresh, sessions
+from .store import Machine, Reader, State, View, fresh
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from pathlib import Path
 
     from ._types import Check, Point, SearchResult
-    from .live import Live
     from .records import HistoryRows
 
 READ_ERRORS = (
@@ -60,28 +58,17 @@ class Recording(NamedTuple):
         )
 
 
-def inventory(
-    root: Path,
-    *,
-    feeds: Mapping[str, Live] | None = None,
-    stopped: Mapping[str, Recording] | None = None,
-) -> tuple[list[Recording], bool]:
-    """Read only metadata. A damaged recording must not hide healthy peers."""
+def inventory(root: Path, *, host: str) -> tuple[list[Recording], bool]:
+    """Resolve only candidates from the requested machine."""
+    from .catalog_index import directory
+
+    data = directory(root)
     runs = []
-    unavailable = False
-    for name in sessions(root):
-        # A completed recording cannot advance. Still check membership above
-        # so removed recordings disappear even while a picker remains open.
-        if stopped and name in stopped:
-            runs.append(stopped[name])
+    unavailable = bool(data.notice)
+    for candidate in data.runs:
+        if candidate.machine.host != host:
             continue
-        feed = feeds.get(name) if feeds else None
-        if feed is not None:
-            view = feed.latest
-            if isinstance(view, View) and view.recording == name and view.live():
-                status = LiveStatus(view.status, view.version, view.received)
-                runs.append(Recording(name, view.machine, status))
-                continue
+        name = candidate.name
         try:
             with Reader(root, name) as reader:
                 runs.append(Recording(name, *reader.metadata()))
@@ -105,7 +92,7 @@ def query(
     """Step back one observation, or seek to the end of a local clock second."""
     now = time.time()
     cursor = position(current) if until is None else (until + 1, "", 0)
-    runs, unavailable = inventory(root)
+    runs, unavailable = inventory(root, host=current.machine.host)
     best = None
     for run in sorted(runs, key=lambda r: r.state.received, reverse=True):
         check()

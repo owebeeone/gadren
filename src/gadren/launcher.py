@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, cast
 
 from gryth import ToolLink
@@ -9,13 +10,16 @@ from pyrolyze.desktop import PanelItem as Item
 from pyrolyze.magic_tabs import Applied
 
 from .actions import page_widget
+from .history import READ_ERRORS, Recording
 from .machines import MachineDirectory, connection_info
 from .panel_state import CORES, CPU, GRAPH, LIST, MEMORY, host_label, when
+from .store import Reader
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
+    from concurrent.futures import Future
 
-    from gryth_pyrolyze.binding import Binding
+    from gryth_pyrolyze.binding import Binding, Seed
 
     from .desktop import TaskDesktop
     from .machines import Sources
@@ -32,8 +36,13 @@ TOOLS = (
 
 
 class LauncherPanel(MachineDirectory):
-    def __init__(self, sources: Sources) -> None:
-        super().__init__(sources)
+    def __init__(
+        self,
+        sources: Sources,
+        seed: Seed | None = None,
+        redraw: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(sources, seed, redraw)
         self.host = next(
             (r.machine.host for r in self.recordings if r.name == sources.default.name),
             None,
@@ -41,15 +50,58 @@ class LauncherPanel(MachineDirectory):
 
     def choose(self, host: str) -> None:
         self.host = host
-        self.refresh(reuse_stopped=True)
+        self.generation += 1
+        self.sync()
 
     def launch(self, tab: Binding, host: str, tool: str) -> None:
-        # Check again in case a new recording started while Launcher was open.
-        self.refresh(reuse_stopped=True)
+        self.generation += 1
+        token = self.generation
+        self.sync()
         run = self.latest(host)
-        if not run:
-            self.notice = "No recording available for this machine."
+        if run and run.live(self.refreshed):
+            self.open_tool(tab, run, tool)
             return
+        candidates = sorted(
+            (r for r in self.recordings if r.machine.host == host),
+            key=lambda r: r.state.started,
+            reverse=True,
+        )
+        index = self.sources.index.current
+
+        def resolve() -> Recording | None:
+            found = []
+            for candidate in candidates:
+                if self.generation != token:
+                    return None
+                try:
+                    with Reader(self.sources.root, candidate.name) as reader:
+                        verified = Recording(candidate.name, *reader.metadata())
+                except READ_ERRORS:
+                    continue
+                if verified.machine.host == host:
+                    found.append(verified)
+            now = time.time()
+            return max(found, key=lambda r: r.rank(now), default=None)
+
+        def ready(future: Future[Recording | None]) -> None:
+            if token != self.generation or self.host != host:
+                return
+            self.notice = ""
+            if index is not self.sources.index.current:
+                self.launch(tab, host, tool)
+                return
+            if future.exception() or not (selected := future.result()):
+                self.notice = "No recording available for this machine."
+            else:
+                self.open_tool(tab, selected, tool)
+            if self.redraw:
+                self.redraw()
+
+        self.notice = "Checking recording…"
+        assert self.seed
+        self.sources.lookup.submit(resolve).add_done_callback(self.seed.ui_guard(ready))
+
+    def open_tool(self, tab: Binding, run: Recording, tool: str) -> None:
         desk = cast("TaskDesktop", tab.desk)
         pane = desk._pane_for(tab.id)
         for target in desk.sessions.values():

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-import threading
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Literal, overload
 
 from gyldan_core import Condition, PropertyType, PropertyValue
@@ -60,7 +60,7 @@ def rate(previous: Fields | None, current: Fields | None, key: str) -> float | N
     return (b - a) * 1e9 / elapsed
 
 
-from .store import Reader, _entries, _resolve
+from .store import Reader, _entries
 
 
 def _matches(
@@ -104,12 +104,14 @@ def read_usage(
     identity: tuple[str, int, int],
     points: Sequence[Point],
     stop: Event,
+    *,
+    session: Reader | None = None,
 ) -> Usage:
     """Resolve the metrics link once per bucket, newest snapshot first."""
     boot, pid, birth = identity
     recording = points[0][1]
     result: Usage = dict.fromkeys(points)
-    with Reader(root, recording) as reader:
+    with nullcontext(session) if session else Reader(root, recording) as reader:
         head = reader.h.snapshot(committed=True)
         state = reader.state_at(head)
         entries = _entries(head, state)
@@ -136,11 +138,16 @@ def read_usage(
                 continue
             change = reader.change_at(head, bucket, version)
             if switched:
-                child = _resolve(reader.h, bucket.handle)
+                child = reader.child(bucket.handle)
             assert child is not None
             fixed = child.at(change)
             if switched:
-                ids = tuple(_metric_ids(fixed, pid, birth, boot))
+                key_id = (bucket.handle, *identity)
+                ids = reader.links.get(key_id, ())
+                if not ids:
+                    ids = tuple(_metric_ids(fixed, pid, birth, boot))
+                    if ids and birth and boot:
+                        reader.links[key_id] = ids
             for key in ids:
                 try:
                     metric = fixed.get_instance(key)
@@ -170,7 +177,7 @@ def read_usage(
 
 
 class ProcessTrend:
-    """Use live rows immediately. Backfill cold history on the panel's worker."""
+    """Use live rows immediately and share missing measurements across tabs."""
 
     def __init__(
         self,
@@ -184,7 +191,8 @@ class ProcessTrend:
         self.deliver = guard(self._complete)
         self.identity: tuple[str, int, int] | None = None
         self.pending: Future[Usage] | None = None
-        self.stop: threading.Event | None = None
+        self.cache = worker.source.timeline.backfill
+        self.generation = self.cache.generation
         self.values: Usage = {}
         self.requested: list[Point] = []
         self.failed: set[Point] = set()
@@ -205,16 +213,17 @@ class ProcessTrend:
     def cancel(self) -> None:
         if self.pending is not None:
             pending, self.pending = self.pending, None
-            assert self.stop is not None
-            self.stop.set()
-            pending.cancel()
+            self.cache.release(pending)
 
     def _complete(self, future: Future[Usage]) -> None:
         if future is not self.pending:
             return
         self.pending = None
+        if self.generation != self.cache.generation:
+            return
         try:
-            self.values.update(future.result())
+            data = future.result()
+            self.values.update((p, data[p]) for p in self.requested if p in data)
         except Exception:  # noqa: BLE001 - keep live data available on read failure
             self.failed.update(self.requested)
         self.refresh()
@@ -224,12 +233,14 @@ class ProcessTrend:
     ) -> list[tuple[Point, Fields | None]]:
         assert view.sample is not None
         identity = view.boot, row.pid, row.birth
-        if identity != self.identity:
+        if identity != self.identity or self.generation != self.cache.generation:
+            self.generation = self.cache.generation
             self.cancel()
             self.identity = identity
             self.values.clear()
             self.failed.clear()
         if self.seconds != seconds:
+            self.failed.clear()
             self.cancel()
             self.seconds = seconds
         source = self.worker.source
@@ -241,7 +252,10 @@ class ProcessTrend:
         retained = set(points)
         self.failed.intersection_update(retained)
         self.values = {p: v for p, v in self.values.items() if p in retained}
-        self.values[end] = None if ended else _values(row, view.sample, view.gap)
+        local: Usage = {}
+        if end not in self.values:
+            local[end] = None if ended else _values(row, view.sample, view.gap)
+            self.values[end] = local[end]
         recent = timeline.recent_views()
         missing = []
         for point in points:
@@ -252,33 +266,30 @@ class ProcessTrend:
                 missing.append(point)
                 continue
             prior = cached.sample.rows.get(row.pid)
-            self.values[point] = (
+            local[point] = self.values[point] = (
                 _values(prior, cached.sample, cached.gap)
                 if prior and prior.birth == row.birth and cached.boot == view.boot
                 else None
             )
+        if local and row.birth:
+            self.cache.remember(identity, self.generation, local)
         if self.pending and not retained.intersection(self.requested):
             self.cancel()
-        if missing and self.pending is None and not self.worker.pending:
-            # Bound background work, newest first. Each read uses one recording's
-            # handle directory. Completion wakes this tab for the next batch.
-            recording = missing[-1][1]
-            self.requested = []
-            for point in reversed(missing):
-                if point[1] == recording:
-                    self.requested.append(point)
-                    if len(self.requested) == 256:
-                        break
-            self.stop = threading.Event()
-            self.pending = self.worker.pool.submit(
-                read_usage, source.root, identity, self.requested, self.stop
-            )
+        remaining, job = self.cache.request(
+            identity,
+            missing,
+            self.values,
+            start=self.pending is None and not self.worker.pending,
+        )
+        if job is not None:
+            self.requested = [p for p in job.points if p in retained]
+            self.pending = job.future
             self.pending.add_done_callback(self.deliver)
         self.progress = None
         if row.birth and not timeline.ready:
             self.progress = (0, 0)
-        elif missing:
-            self.progress = (len(points) - len(missing), len(points))
+        elif remaining:
+            self.progress = (len(points) - remaining, len(points))
         observations = [(point, self.values.get(point)) for point in points]
         # Exits retain the last counters for inspection, but are not new readings.
         while observations and observations[-1][1] is None:

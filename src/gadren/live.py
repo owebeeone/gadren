@@ -30,13 +30,18 @@ class Live:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.task: asyncio.Task[None] | None = None
 
-    def subscribe(self, callback: Callable[[LiveUpdate], None]) -> None:
+    def subscribe(
+        self,
+        callback: Callable[[LiveUpdate], None],
+        *,
+        initial: LiveUpdate | None = None,
+    ) -> None:
         with self.lock:
             self.callbacks.add(callback)
             if len(self.callbacks) == 1:
                 self.thread = threading.Thread(target=self._worker, daemon=True)
                 self.thread.start()
-            if self.latest is not None:
+            if self.latest is not None and self.latest is not initial:
                 callback(self.latest)
 
     def unsubscribe(self, callback: Callable[[LiveUpdate], None]) -> None:
@@ -67,7 +72,7 @@ class Live:
 
     def _post(self, view: LiveUpdate) -> None:
         with self.lock:
-            if self.callbacks and isinstance(view, View) and view.sample:
+            if self.callbacks and isinstance(view, View):
                 self.timeline.observe(view)
             self.latest = view
             for callback in self.callbacks:

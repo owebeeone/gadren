@@ -245,6 +245,13 @@ def exercise(root: Path) -> None:
             picker.activated.emit(picker.findText("remote.invalid"))
             pump()
             page.click("launch-" + LIST)
+            deadline = time.monotonic() + 4
+            while (
+                list(desk.sessions.values())[-1] is launcher
+                and time.monotonic() < deadline
+            ):
+                pump()
+                time.sleep(0.005)
             tab = list(desk.sessions.values())[-1]
             assert tab.params["recording"] == remote.name
             assert desk._pane_for(tab.id) == desk._pane_for(launcher.id)

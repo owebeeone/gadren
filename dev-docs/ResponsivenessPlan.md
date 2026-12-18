@@ -1,6 +1,6 @@
 # Gadren responsiveness plan
 
-**Status** — Proposed. This pass covers diagnosis and planning only. The goal is to show the selected machine or process immediately and avoid repeating queries for data already loaded, even when opening a second panel.
+**Status** — Implemented in Gadren with the approved Gyldan direct child lookup. Admin subscription changes remain a separate proposal. See [measurements and remaining limits](ResponsivenessResults.md). The goal is to show the selected machine or process immediately and avoid repeating queries for data already loaded, even when opening a second panel.
 
 ## What we know
 
@@ -51,7 +51,7 @@ If only traversal is available, share one traversal within the read session, nev
 
 ### 5. Separate proposals for Gyldan and Admin
 
-These changes need separate approval. Steps 1–4 can proceed inside Gadren.
+Only the Gyldan lookup was approved for this pass. Steps 1–4 are scoped to Gadren.
 
 - **Gyldan Shared and Engine** — The installed named-handle API rejected a child UUID. The iterator builds the entire handle tree before yielding, and native sampling showed child enumeration loading storage metadata. Check for a supported targeted lookup in the current release. If missing, expose direct child resolution by ID within the open database, loading only required ancestors. Preserve access, snapshot consistency, retirement and reader lifetime guarantees. Test unrelated sibling count against lookup work. Making Python iteration lazy alone may still load native siblings.
 - **Gyldan Admin** — Probe advancing a tracked selection on a committed child version before changing the subscription. Prefer a targeted change feed where supported. Retain a full baseline on first open and explicit resynchronization when continuity cannot be proved. Test a single changed row, untouched rows, parent-only updates, rotation and a missed revision. Verify edit conflict metadata matches the full query.

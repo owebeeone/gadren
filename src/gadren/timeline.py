@@ -6,25 +6,25 @@ import threading
 import time
 from bisect import bisect_left, bisect_right, insort
 from collections import OrderedDict
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import msgspec
 
-from .history import READ_ERRORS, inventory, position
+from .backfill import Backfill
+from .catalog_index import directory
+from .history import READ_ERRORS, position
 from .records import HistoryRows
-from .store import Reader, _entries, _resolve, core_values, io_values, sessions
+from .store import Reader, View, _entries, core_values, io_values
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
-    from concurrent.futures import Future
     from pathlib import Path
     from threading import Event
 
     from ._types import Check, Fields, Point, SearchResult, SeekPoint, SystemValues
     from .live import Live
     from .model import SystemIO
-    from .recording_schema import View
 
 
 def counters(io: SystemIO, clock: int, epoch: str) -> Fields:
@@ -35,12 +35,15 @@ def positions(
     root: Path, host: str, stop: Event
 ) -> tuple[list[Point], bool, dict[str, int]]:
     points = []
-    runs, skipped = inventory(root)
+    data = directory(root)
+    runs, skipped = data.runs, bool(data.notice)
     ages = {
         r.name: r.machine.age for r in runs if r.machine.age and r.machine.host == host
     }
     for run in runs:
-        if run.machine.host != host or not run.state.version:
+        if stop.is_set():
+            break
+        if run.machine.host != host:
             continue
         try:
             with Reader(root, run.name) as reader:
@@ -95,7 +98,7 @@ def system_values(
                         ):
                             continue
                         if child is None or child.get_id() != bucket.handle:
-                            child = _resolve(reader.h, bucket.handle)
+                            child = reader.child(bucket.handle)
                         change = reader.change_at(head, bucket, version)
                         fixed, key = child.at(change), bucket.sample
                     else:
@@ -131,6 +134,8 @@ class Timeline:
     def __init__(self, root: Path, refresh: Check) -> None:
         self.root, self.refresh = root, refresh
         self.lock = threading.Lock()
+        self.backfill = Backfill(root)
+        self.past: OrderedDict[tuple[str, int], View] = OrderedDict()
         self.recent: OrderedDict[Point, View] = OrderedDict()
         self.system: dict[Point, SystemValues | None] = {}
         self.fetching = False
@@ -146,6 +151,8 @@ class Timeline:
                 self.stop.set()
             self.points.clear()
             self.recent.clear()
+            self.past.clear()
+            self.backfill.clear()
             self.system.clear()
             self.fetching = False
             self.ages.clear()
@@ -153,20 +160,40 @@ class Timeline:
             self.ready = False
 
     def observe(self, view: View) -> None:
-        assert view.sample is not None
+        if view.sample is None:
+            self.close()
+            return
         with self.lock:
             point = position(view)
+            withdrawn = self.last and not self.last.visible_entries.issubset(
+                view.visible_entries
+            )
             if (
                 self.last
+                and not withdrawn
+                and self.last.commit_id == view.commit_id
                 and self.last.version == view.version
                 and self.last.floor == view.floor
             ):
                 return
             rebuild = (
                 self.last is None
+                or withdrawn
                 or view.floor != self.last.floor
                 or view.previous != self.last.version
             )
+            if self.last and (
+                withdrawn
+                or view.floor != self.last.floor
+                or (
+                    view.version == self.last.version
+                    and view.commit_id != self.last.commit_id
+                )
+            ):
+                self.recent.clear()
+                self.past.clear()
+                self.backfill.clear()
+                rebuild = True
             self.last = view
             self.recent[point] = view
             if len(self.recent) > 60:
@@ -367,9 +394,42 @@ class Timeline:
         with self.lock:
             return dict(self.recent)
 
-    def cached(self, point: Point) -> View | None:
+    def lookup(self, point: SeekPoint, commit: str = "") -> View | None:
+        stamp, name, version = point
         with self.lock:
-            return self.recent.get(point)
+            view = self.past.get((name, version))
+            if view is None:
+                view = next(
+                    (
+                        v
+                        for v in reversed(self.recent.values())
+                        if v.version == version and v.recording == name
+                    ),
+                    None,
+                )
+            if (
+                not view
+                or not view.commit_id
+                or not self.last
+                or view.machine.host != self.last.machine.host
+                or (stamp is not None and view.received != stamp)
+                or (commit and commit != view.commit_id)
+                or (
+                    view.machine.age and view.received + view.machine.age <= time.time()
+                )
+            ):
+                return None
+            return msgspec.structs.replace(view, offset=1)
+
+    def remember(self, view: View, generation: int) -> None:
+        with self.lock:
+            if generation != self.backfill.generation:
+                raise CancelledError
+            key = view.recording, view.version
+            self.past[key] = view
+            self.past.move_to_end(key)
+            if len(self.past) > 8:
+                self.past.popitem(last=False)
 
 
 class HistoryWorker:
@@ -382,6 +442,7 @@ class HistoryWorker:
         *,
         system_only: bool = False,
     ) -> None:
+        self.generation = 0
         self.system_only = system_only
         self.source, self.deliver = source, deliver
         self.pool = ThreadPoolExecutor(
@@ -402,36 +463,63 @@ class HistoryWorker:
         self.cancel()
         self.pool.shutdown(wait=False, cancel_futures=True)
 
-    def submit(self, point: SeekPoint) -> None:
+    def submit(
+        self, point: SeekPoint, *, debounce: bool = False, commit: str = ""
+    ) -> None:
         self.cancel()
         self.stop = threading.Event()
-        self.pending = self.pool.submit(self._read, self.stop, point)
+        timeline = self.source.timeline
+        self.generation = timeline.backfill.generation
+        cached = timeline.lookup(point, commit)
+        if cached is not None:
+            if self.system_only and cached.sample:
+                sample = msgspec.structs.replace(cached.sample, rows={}, namespaces={})
+                cached = msgspec.structs.replace(cached, sample=sample, exits={})
+            self.pending = Future()
+            self.pending.set_result((cached, timeline.skipped))
+        else:
+            self.pending = self.pool.submit(
+                self._read, self.stop, point, debounce, commit, self.generation
+            )
         self.pending.add_done_callback(self.deliver)
 
-    def _read(self, stop: Event, point: SeekPoint) -> SearchResult:
+    def _read(
+        self,
+        stop: Event,
+        point: SeekPoint,
+        debounce: bool,
+        commit: str,
+        generation: int,
+    ) -> SearchResult:
         def check() -> None:
-            if stop.is_set():
+            if stop.is_set() or generation != self.source.timeline.backfill.generation:
                 raise CancelledError
 
         root, name = self.source.root, self.source.name
-        if stop.wait(0.08):  # Coalesce rapid thumb movement and key repeats.
+        if debounce and stop.wait(0.08):
             raise CancelledError
-        _, recording, version = point
-        if recording not in sessions(root):
-            return None, False
-        with Reader(root, name) as primary:
-            machine, _ = primary.metadata()
+        stamp, recording, version = point
+        source = self.source.latest
+        host = None
+        if isinstance(source, View) and source.recording == name:
+            host = source.machine.host
+        elif recording != name:
+            with Reader(root, name) as primary:
+                host = primary.metadata()[0].host
         check()
         with Reader(root, recording, charts=True) as reader:
-            if reader.metadata()[0].host != machine.host:
+            if host is not None and reader.metadata()[0].host != host:
                 return None, False
             result = reader.read(
-                at=version,
-                system_only=self.system_only,
-                history=self.rows,
-                reuse=self.source.timeline.cached((point[0], recording, version))
-                if point[0] is not None
-                else None,
-                check=check,
+                at=version, system_only=self.system_only, history=self.rows, check=check
             )
-        return (result if result.sample else None), self.source.timeline.skipped
+        check()
+        if (
+            not result.sample
+            or (stamp is not None and result.received != stamp)
+            or (commit and result.commit_id != commit)
+        ):
+            return None, False
+        if not self.system_only:
+            self.source.timeline.remember(result, generation)
+        return result, self.source.timeline.skipped

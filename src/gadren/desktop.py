@@ -64,7 +64,7 @@ def _taps(
         source = source.resolve(name)
     elif name and name != source.name:
         raise ValueError("Unknown recording.")
-    state = State(source, window=seed.params.get("seconds", 60))
+    state = State(source, latest=source.latest, window=seed.params.get("seconds", 60))
     if initial_metric is not None:
         state.metrics = (initial_metric,)
     frame = atom(seed.keys.key("gadren.frame"), initial=0)
@@ -91,10 +91,15 @@ def _taps(
     def update() -> None:
         with lock:
             value = pending.pop()
-        if (
-            state.history
-            and state.history.machine.age
-            and state.history.received + state.history.machine.age <= time.time()
+        if state.history and (
+            (
+                state.worker
+                and state.worker.generation != source.timeline.backfill.generation
+            )
+            or (
+                state.history.machine.age
+                and state.history.received + state.history.machine.age <= time.time()
+            )
         ):
             state.history = None
             state.blocked = True
@@ -113,7 +118,7 @@ def _taps(
             pending.append(value)
         post()
 
-    source.subscribe(deliver)
+    source.subscribe(deliver, initial=state.latest)
     seed.cleanup(source.unsubscribe, deliver)
     return (frame, atom(seed.keys.key("gadren.panel"), initial=state))
 
@@ -153,6 +158,8 @@ def _process_fields(keys: Keys) -> tuple[LinkField, ...]:
             ("birth", int),
             ("epoch", str),
             ("boot", str),
+            ("received", float),
+            ("commit", str),
             ("history_recording", str),
             ("version", int),
             ("recording", str),
@@ -238,18 +245,34 @@ def configuration(keys: Keys, *, source: Live) -> Plugin:
     return Plugin(keys.plugin(CONFIGURATION), tools={CONFIGURATION: tool})
 
 
-def launcher(keys: Keys, *, sources: Sources) -> Plugin:
-    def taps(seed: Seed) -> tuple[Tap, ...]:
-        return (atom(seed.keys.key(LAUNCHER), initial=LauncherPanel(sources)),)
+def _directory_taps(
+    sources: Sources,
+    key: str,
+    factory: type[LauncherPanel | MachinePanel],
+    seed: Seed,
+) -> tuple[Tap, ...]:
+    frame = atom(seed.keys.key("gadren.directory"), initial=0)
+    revision = 0
 
+    def redraw() -> None:
+        nonlocal revision
+        revision += 1
+        frame.set(revision)
+
+    panel = factory(sources, seed, redraw)
+    return (frame, atom(seed.keys.key(key), initial=panel))
+
+
+def launcher(keys: Keys, *, sources: Sources) -> Plugin:
+    sources.index.start()
+    taps = partial(_directory_taps, sources, LAUNCHER, LauncherPanel)
     tool = Tool("Launcher", views={"qt6": Launcher}, tab_taps=taps)
     return Plugin(keys.plugin(LAUNCHER), tools={LAUNCHER: tool})
 
 
 def machines(keys: Keys, *, sources: Sources) -> Plugin:
-    def taps(seed: Seed) -> tuple[Tap, ...]:
-        return (atom(keys.key("gadren.machines"), initial=MachinePanel(sources)),)
-
+    sources.index.start()
+    taps = partial(_directory_taps, sources, "gadren.machines", MachinePanel)
     tool = Tool("Machines", views={"qt6": Machines}, tab_taps=taps)
     return Plugin(keys.plugin("gadren.machines"), tools={MACHINES: tool})
 
@@ -316,9 +339,13 @@ class TaskDesktop(Desktop):
             # Resolve at activation time because a list can move between panes.
             origin = link.params.get("origin")
             source = self.sessions.get(origin) if type(origin) is int else None
-            if source and source.tool_id == LIST and not source.retired:
-                if pane := self._pane_for(source.id):
-                    region = pane.id
+            if (
+                source
+                and source.tool_id == LIST
+                and not source.retired
+                and (pane := self._pane_for(source.id))
+            ):
+                region = pane.id
         return super().open(link, region=region, _wired=_wired)
 
 

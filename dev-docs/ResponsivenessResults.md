@@ -1,0 +1,76 @@
+# Launcher and Inspector responsiveness
+
+Compared with Gadren checkpoint `e0e05fa` on an Apple silicon Mac. The [plan](ResponsivenessPlan.md) covers Gadren and the approved targeted handle lookup in Gyldan. Admin subscriptions, collection, schema and recording format stayed unchanged.
+
+## What changed
+
+- Launcher and Machines share a background directory read from Main. A verified live feed can open its tools immediately. Otherwise a worker checks the selected machine's candidates. Older catalogs can still supply their own machine records.
+- Inspector and expanded process charts share metric points and outstanding reads within a feed. A second tab joins overlapping work. Closing one tab leaves work needed by another intact. Each tab keeps its own cursor and time range.
+- History reuses up to 60 recent views and eight historical views, with an estimated 8 MiB budget per feed for shared counters. The cache distinguishes process lifetimes by boot, PID and birth, and samples by recording, receipt time and version. Historical links carry the commit for verification. Directory withdrawals invalidate cached history. The reader releases its session after one second idle.
+- Gyldan checks direct membership before opening a child by UUID. A native test denies access to an unrelated sibling and checks that the requested handle can still be opened and reused. Older providers and nested legacy catalogs retain a traversal fallback.
+
+## Qt replay
+
+Three machine identities, six stopped recordings, 18 overlays, 63 samples per recording, 64 processes per sample. Each run used the same generated catalog, offscreen Qt and a read-only Process List with its feed and timeline ready. The directory can preload during startup. Each loop opened and closed Launcher, opened a new Inspector for the same process, waited for both 61-point series, requested the preceding sample and closed the Inspector.
+
+Times in milliseconds, **median / p95** over 30 warm loops. The middle column isolates Gadren with the original provider. The last adds the Release native provider and matching handle wrapper while keeping the installed notification stack fixed.
+
+| Interaction | Checkpoint | Gadren alone | With targeted lookup |
+|---|---:|---:|---:|
+| Machine picker available | 842.85 / 929.77 | 38.55 / 60.55 | 38.62 / 61.51 |
+| Inspector row available | 67.06 / 93.23 | 62.23 / 72.34 | 61.23 / 64.93 |
+| Inspector CPU and memory series complete | 312.23 / 331.07 | 62.26 / 72.37 | 61.25 / 64.96 |
+| Previous sample selected | 538.15 / 570.00 | 0.18 / 0.23 | 0.17 / 0.21 |
+| Longest interval between event pumps per loop | 842.84 / 929.77 | 62.35 / 72.46 | 61.34 / 65.16 |
+
+Row and series times share a start. The seek ends when the correct historical version is selected. The harness inspects widget data and pumps Qt events. It cannot measure presentation to the display.
+
+First interaction in each run, milliseconds, one observation per cell. This excludes application startup.
+
+| Interaction | Checkpoint | Gadren alone | With targeted lookup |
+|---|---:|---:|---:|
+| Machine picker | 940.85 | 41.36 | 39.83 |
+| Inspector row | 73.41 | 65.33 | 63.56 |
+| Both chart series | 329.18 | 290.93 | 196.43 |
+| Previous sample | 523.35 | 293.59 | 192.25 |
+
+The first loop went from 12 database opens (eight on the UI thread) and ten full traversals to two background opens and zero traversals. Gadren alone needed two traversals. Across 30 reopens, both new configurations eliminated all 360 opens, 300 traversals and 30 metric batches. The checkpoint enumerated 5,700 handles over those repeated traversals.
+
+Viewer CPU time per warm loop was 1,649 / 152 / 150 ms respectively. Maximum RSS sampled at loop boundaries was 440 / 546 / 221 MiB. These sparse readings can miss peaks. Gadren alone did use more resident memory in this run. Loop CPU includes UI dispatch and closing tabs. This replay does not measure steady monitoring CPU against G5.
+
+## Cold lookup and range checks
+
+Median of five fresh reads of 61 identical CPU values. Every other overlay belonged to an unrelated machine. The harness checked all values. File caches were left warm.
+
+| Overlays | Checkpoint ms | Gadren alone ms | With targeted lookup ms |
+|---|---:|---:|---:|
+| 1 | 68.50 | 73.86 | 62.57 |
+| 18 | 213.47 | 242.44 | 126.97 |
+| 48 | 698.44 | 673.74 | 159.83 |
+
+Opening the catalog and checking parent metadata still cost more with more siblings. Across 1 to 48 overlays the increase was 97 ms with targeted lookup and 630 ms at the checkpoint. The tests establish avoidance of unrelated child storage. They do not establish constant-time lookup.
+
+A separate series check used 421 synthetic samples ten seconds apart across hourly buckets, a fresh feed per range and a second Inspector on the same feed. Every CPU and RSS point matched the generating sequence. Each second request started zero jobs with the new pair. Single observations below exclude Qt and initial indexing.
+
+| Range | Readings | Checkpoint reopen ms | Paired first ms | Paired reopen ms |
+|---|---:|---:|---:|---:|
+| 1 minute | 7 | 52.70 | 46.71 | 0.032 |
+| 10 minutes | 61 | 78.38 | 84.36 | 0.056 |
+| 1 hour | 361 | 305.55 | 266.41 | 0.209 |
+| All | 421 | 363.26 | 303.54 | 0.243 |
+
+A read-only check on the Mac's three-machine catalog read six recording entries in 149 ms with traversal disabled. For one DaBeest process in a 507-row sample, preparing 60 points took 706 ms initially and 0.068 ms on reuse. The points were identical. This used the latest trend as a prepared index. It did not reproduce the original user click. Existing cumulative gap counts stayed at one for the Pi, two for DaBeest and zero for the Mac between checks. The running apps stayed open. No independent Admin on/off comparison was made.
+
+## Reproduction and checks
+
+Use a fresh directory for generation. Run these tools from this revision with the desired installed packages selected in each test environment. Keep the same fixture between builds by omitting `--create` on repeats.
+
+```sh
+python tools/benchmark_responsiveness.py build/replay --create 3 --count 30
+for n in 1 18 48
+do
+    python tools/benchmark_lookup.py "build/lookup-$n" --create "$n" --count 5
+done
+```
+
+The packaged Gadren suite passed 74 tests with four skips both on the benchmark configuration and on the matched Gyldan Shared and Core Python sources. Nine focused direct-mode tests passed on the benchmark configuration. Ruff and mypy passed. Gyldan Core passed 68 checks. The duplicate unoptimized Engine database run was stopped after the optimized test completed. The Engine database tests including sibling isolation passed with assertions enabled at `-O1`, along with database history and focused lifecycle and concurrency cases. Existing signedness warnings in the Engine model view required `-Wno-error=sign-conversion` in the test build. The benchmark provider used Release `-O3`. Gyldan Shared Python passed 364 tests with eight skips in the initial environment. Its remaining CLI test passed after installing the missing wheel entry point in the isolated environment.
