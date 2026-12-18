@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import msgspec
-from gyldan_core import HandleEnum
 from gyldan_shared import Catalog
 
 from . import directory
@@ -181,9 +180,7 @@ class Recorder(AbstractContextManager["Recorder"]):
         bucket = state.buckets[-1]
         rotate = bucket.first == state.version
         if rotate:
-            self.data = directory.acquire(
-                lambda: self.h.create_handle(HandleEnum.OVERLAY)
-            )
+            self.data = directory.create_overlay(self.h)
             bucket.handle = self.data.get_id()
         assert self.data is not None
         state.child_change = self.data.change + 1

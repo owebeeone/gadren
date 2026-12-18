@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 import msgspec
+from gyldan_core import HandleEnum
 from gyldan_core.errors import DatabaseRefused, NotThere, WriterBusy
 
 from .recording_schema import (
@@ -21,6 +24,7 @@ from .recording_schema import (
 from .records import define_processes
 
 if TYPE_CHECKING:
+    from _thread import LockType
     from collections.abc import Callable, Iterator
 
     from gyldan_shared import Catalog, CoreHandle, NativeDatabaseSession
@@ -29,13 +33,24 @@ if TYPE_CHECKING:
     from .recording_schema import Machine
 
 
-def acquire[T](operation: Callable[[], T]) -> T:
+_writers: WeakValueDictionary[str, LockType] = WeakValueDictionary()
+_guard = threading.Lock()
+
+
+def _writer(main: CoreHandle) -> LockType:
+    """Queue local monitors for Main without serializing their overlay writes."""
+    key = main.get_id()
+    with _guard:
+        return _writers.setdefault(key, threading.Lock())
+
+
+def acquire[T](operation: Callable[[], T], *, attempts: int = 10) -> T:
     """Shared's writer lease is non-blocking. Retry acquisition only."""
-    for attempt in range(10):
+    for attempt in range(attempts):
         try:
             return operation()
         except (WriterBusy, DatabaseRefused) as error:
-            if attempt == 9 or (
+            if attempt == attempts - 1 or (
                 isinstance(error, DatabaseRefused) and error.reason != "busy"
             ):
                 raise
@@ -43,9 +58,28 @@ def acquire[T](operation: Callable[[], T]) -> T:
     raise AssertionError
 
 
+class RotationWriterTimeout(TimeoutError):
+    """A new bucket could not acquire Main before any data was written."""
+
+
+def create_overlay(main: CoreHandle) -> CoreHandle:
+    """Creating a child needs the same Main writer as publishing a folder entry."""
+    with _writer(main):
+        try:
+            # Other processes can still own Main. Allow about five seconds
+            # of backoff without changing the shorter reader retry budget.
+            return acquire(lambda: main.create_handle(HandleEnum.OVERLAY), attempts=30)
+        except (WriterBusy, DatabaseRefused) as error:
+            if isinstance(error, DatabaseRefused) and error.reason != "busy":
+                raise
+            # No handle was allocated. The monitor can mark a gap and restart
+            # from a new baseline if the lease remains unavailable.
+            raise RotationWriterTimeout("Main writer busy during rotation") from error
+
+
 @contextmanager
 def editing(main: CoreHandle) -> Iterator[None]:
-    with ExitStack() as stack:
+    with _writer(main), ExitStack() as stack:
         acquire(lambda: stack.enter_context(main.transaction()))
         yield
 

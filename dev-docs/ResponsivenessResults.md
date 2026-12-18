@@ -111,8 +111,16 @@ Worker reader opens fell from 31 to one per replay. For each pair the digest mat
 
 On the same 18-overlay fixture described above, 30 repeat loops with each build used zero additional database opens and zero process history batches. Median / p95 repeated seek latency was 0.17 / 0.22 ms at the checkpoint and 0.17 / 0.21 ms with retention. Both runs used the same Qt provider. This workload exercises cached navigation and is independent of the consecutive-position improvement.
 
-### Separate follow-up for local recording
+### Hourly rotation investigation
 
 During the read-only checks, the local Mac recording in this catalog had stopped at version 3,517. The last receipt was 2026-12-18 15:59:59.857 local time, before the benchmark. The status was `storage or capture failed` with one published bucket. The remote recordings continued advancing. DaBeest had two gaps and the launch log contained two timeout messages. The Pi had no reported gaps.
 
-The Mac failure left no newer local samples. Its timing suggests checking hourly rotation first, but the generic exit status in `Recorder.__exit__` does not identify the failing operation. Capture the original exception and reproduce simultaneous rotations from three writers in a temporary catalog. This did not block the fixed-position replay. No recorder or storage changes were made for this finding.
+The catalog contained new 16:00 overlays for the Pi and DaBeest. The Mac had no new overlay, even among unpublished handles. Its old journal was last modified at 16:00:01.835. The original monitor did not log the exception, so its exact cause is inferred from the timing and the reproduced failure.
+
+Creating an overlay and publishing a directory entry both require the Main writer. At checkpoint `10ed932`, the ten acquisition attempts allowed 915 ms of sleep. A second session holding Main for 1.4 seconds reproduced a fatal `WriterBusy` at `create_handle` in 0.94 seconds. This failure occurred before the publication recovery loop. The capture retry path handled timeouts but did not handle this exception.
+
+Gadren now serializes Main edits and child creation per Main handle within the process. The baseline and normal sample transactions still run on independent overlays. For an outside writer, child creation allows about five seconds of backoff for explicit busy responses. If those attempts are exhausted before the handle is created, the monitor records a gap and requests a fresh baseline. Other database refusals still propagate. The reader retry policy is unchanged.
+
+In a temporary catalog with three concurrent writers simulating 237, 507 and 765 processes, nine buckets per writer produced 102 busy responses before coordination and zero afterward. Both stress runs completed, so the separate held-lease test is the deterministic failure case. A real Mac capture alongside two simulated remote feeds recorded 24 samples each across five short buckets with no gaps. The regression tests in [test_shared_directory.py](../tests/test_shared_directory.py) exercise three separate processes, coordinated and independent writers, and recovery from prolonged contention.
+
+A final check used the normal 3,600-second setting and the real 18:00 boundary in an isolated catalog. The Mac collector and both simulated remote sources each recorded 24 consecutive samples. For all three, the new bucket began at version 11. Every sequence number was readable and there were no gaps or rejected handle creations. Separately, holding Main for 5.65 seconds produced one explicit `RotationWriterTimeout` gap and the monitor recovered with a fresh baseline.

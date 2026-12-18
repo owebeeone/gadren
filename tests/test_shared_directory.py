@@ -1,4 +1,4 @@
-"""Two independent monitors publish through one catalog and schema."""
+"""Independent monitors publish through one catalog and schema."""
 
 from __future__ import annotations
 
@@ -13,10 +13,13 @@ from gadren.model import Snapshot, difference
 from gadren.store import Catalog, Machine, Reader, Recorder, sessions
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from multiprocessing.synchronize import Barrier
     from pathlib import Path
 
     from pytest import MonkeyPatch
+
+    from gadren._types import Delivery
 
 
 def _record(root: Path, host: str, gate: Barrier) -> None:
@@ -25,15 +28,15 @@ def _record(root: Path, host: str, gate: Barrier) -> None:
         previous = None
         for seq in range(4):
             gate.wait(15)
-            sample = Snapshot(host, seq, seq + 1, 10, 100, 50, {})
+            sample = Snapshot(host or "mac", seq, seq + 1, 10, 100, 50, {})
             rec.append(difference(previous, sample), "boot", 100 + seq)
             previous = sample
 
 
 def test_concurrent_creation_and_rotation(tmp_path: Path) -> None:
     ctx = multiprocessing.get_context("spawn")
-    gate = ctx.Barrier(2)
-    hosts = {"pi", "windows"}
+    hosts = {"pi", "windows", ""}
+    gate = ctx.Barrier(len(hosts))
     jobs = [ctx.Process(target=_record, args=(tmp_path, host, gate)) for host in hosts]
     for job in jobs:
         job.start()
@@ -50,7 +53,7 @@ def test_concurrent_creation_and_rotation(tmp_path: Path) -> None:
     [database] = Catalog(tmp_path).databases()
     assert database.name == "gadren"
     names = sessions(tmp_path)
-    assert len(names) == 2
+    assert len(names) == len(hosts)
     seen = set()
     for name in names:
         with Reader(tmp_path, name, charts=True) as reader:
@@ -58,15 +61,18 @@ def test_concurrent_creation_and_rotation(tmp_path: Path) -> None:
             seen.add(machine.host)
             assert len(state.buckets) == 2
             assert state.status == "stopped" and not state.gaps
-            assert (
-                reader.h.record(state.directory)["properties"]["name"] == machine.host
+            assert reader.h.record(state.directory)["properties"]["name"] == (
+                machine.host or "Local"
             )
             assert not reader.h.records("Session")
-            assert len(list(reader.h.iterator())) == 5
+            assert len(list(reader.h.iterator())) == 1 + 2 * len(hosts)
             for i in range(4):
                 view = reader.read(i)
                 assert view.sample is not None
-                assert (view.sample.epoch, view.sample.seq) == (machine.host, 3 - i)
+                assert (view.sample.epoch, view.sample.seq) == (
+                    machine.host or "mac",
+                    3 - i,
+                )
                 assert len(view.trend) == 4 - i
     assert seen == hosts
 
@@ -156,3 +162,101 @@ def test_failed_rollover_marks_last_published_session(
         assert result.sample == first
         assert result.status == "storage or capture failed"
         assert len(reader.metadata()[1].buckets) == 1
+
+
+@pytest.mark.parametrize("coordinated", [True, False], ids=["local", "external"])
+def test_rollover_waits_for_busy_main(tmp_path: Path, coordinated: bool) -> None:
+    """Another session can hold Main longer than the ordinary open retry budget."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import patch
+
+    from gadren import directory
+
+    with Recorder(tmp_path, Machine()) as local:
+        first = Snapshot("local", 0, 1, 5, 100, 50, {})
+        second = Snapshot("local", 1, 2, 7, 100, 50, {})
+        local.append(difference(None, first), "boot", 3599)
+        locked = threading.Event()
+        release = threading.Event()
+
+        def hold_main() -> None:
+            with Catalog(tmp_path).open(name="gadren") as sibling:
+                main = sibling.get_handle()
+                # An independent client need not participate in Gadren's lock.
+                with directory.editing(main) if coordinated else main.transaction():
+                    locked.set()
+                    release.wait(1.4)
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            patch.object(
+                local.h, "create_handle", wraps=local.h.create_handle
+            ) as create,
+        ):
+            holder = pool.submit(hold_main)
+            try:
+                assert locked.wait(5)
+                local.append(difference(first, second), "boot", 3600)
+            finally:
+                release.set()
+                holder.result(timeout=5)
+            if coordinated:
+                assert create.call_count == 1
+            else:
+                assert create.call_count > 1
+        with Reader(tmp_path, local.name) as reader:
+            _, state = reader.metadata()
+            assert state.version == 2 and not state.gaps
+            assert len(state.buckets) == 2
+            assert reader.read().sample == second
+            assert reader.read(1).sample == first
+
+
+def test_prolonged_contention_restarts_with_an_explicit_gap(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from gyldan_core.errors import WriterBusy
+    from gyldan_shared import CoreHandle
+
+    from gadren import directory, feed
+
+    attempts = 0
+
+    def batches(*args: object) -> Iterator[Delivery]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            first = Snapshot("first", 0, 1, 5, 100, 50, {})
+            yield difference(None, first), "boot", "test", 3599.0
+            with monkeypatch.context() as blocked:
+                clock = Mock(wraps=directory.time)
+                clock.sleep = Mock()
+                blocked.setattr(directory, "time", clock)
+                busy = Mock(side_effect=WriterBusy("writer_busy", "main"))
+                blocked.setattr(CoreHandle, "create_handle", busy)
+                next_sample = Snapshot("first", 1, 2, 7, 100, 50, {})
+                yield difference(first, next_sample), "boot", "test", 3600.0
+        else:
+            fresh = Snapshot("second", 0, 3, 8, 100, 50, {})
+            yield difference(None, fresh), "boot", "test", 3601.0
+
+    monkeypatch.setattr(feed, "_local", batches)
+    monitor = feed.Monitor(tmp_path, Machine(metrics_only=True), count=2)
+    try:
+        name = monitor.start()
+        monitor.thread.join(timeout=10)
+        assert not monitor.thread.is_alive() and not monitor.error and attempts == 2
+        with Reader(tmp_path, name) as reader:
+            _, state = reader.metadata()
+            assert len(state.buckets) == 2 and state.version == 2
+            latest = reader.read()
+            assert latest.gap and latest.gaps == 1
+            assert "RotationWriterTimeout" in latest.reason
+            assert latest.sample and latest.sample.epoch == "second"
+            assert reader.read(1).received == 3599.0
+    finally:
+        monitor.close()
