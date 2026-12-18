@@ -22,7 +22,12 @@ if TYPE_CHECKING:
 
 def inspector_form(tab: Binding) -> list[Item]:
     s = _state(tab)
-    v, items = _header(s)
+    identity = (
+        (tab.params.get("boot", ""), tab.params["pid"], tab.params["birth"])
+        if "pid" in tab.params
+        else None
+    )
+    v, items = _header(s, identity)
     if not v or v.sample is None:
         return items
     pid = tab.params.get("pid")

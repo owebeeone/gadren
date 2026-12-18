@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import threading
 import time
-from bisect import bisect_left, bisect_right, insort
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import msgspec
 
+from .availability import Availability, Track
 from .backfill import Backfill
 from .catalog_index import directory
 from .history import READ_ERRORS, position
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from threading import Event
 
     from ._types import Check, Fields, Point, SearchResult, SeekPoint, SystemValues
+    from .backfill import Identity
     from .live import Live
     from .model import SystemIO
 
@@ -135,6 +137,7 @@ class Timeline:
         self.root, self.refresh = root, refresh
         self.lock = threading.Lock()
         self.backfill = Backfill(root)
+        self.availability = Availability(root, self.lock, refresh)
         self.past: OrderedDict[tuple[str, int], View] = OrderedDict()
         self.recent: OrderedDict[Point, View] = OrderedDict()
         self.system: dict[Point, SystemValues | None] = {}
@@ -149,6 +152,7 @@ class Timeline:
         with self.lock:
             if self.stop:
                 self.stop.set()
+            self.availability.clear()
             self.points.clear()
             self.recent.clear()
             self.past.clear()
@@ -199,6 +203,7 @@ class Timeline:
             if len(self.recent) > 60:
                 self.recent.popitem(last=False)
             if rebuild:
+                self.availability.clear()
                 if self.stop:
                     self.stop.set()
                 self.stop = threading.Event()
@@ -213,7 +218,15 @@ class Timeline:
                     daemon=True,
                 ).start()
             # A live sample can arrive while the initial directory is loading.
-            insort(self.points, point)
+            # The index snapshot can include this sample before its live
+            # notification arrives. A duplicate would shift every later mark.
+            index = bisect_left(self.points, point)
+            if index == len(self.points):
+                self.points.append(point)
+                self.availability.observe(index, view)
+            elif self.points[index] != point:
+                self.availability.clear()
+                self.points.insert(index, point)
             if self.system or self.fetching:
                 self.system[point] = (
                     view.sample.cpu,
@@ -227,12 +240,19 @@ class Timeline:
                 )
             if self.ages:
                 now = time.time()
+                previous_points = self.points
                 self.points = [
                     p
                     for p in self.points
                     if p[1] not in self.ages or p[0] + self.ages[p[1]] > now
                 ]
 
+                lost = len(previous_points) - len(self.points)
+                if lost:
+                    if previous_points[lost:] == self.points:
+                        self.availability.trim(lost)
+                    else:
+                        self.availability.clear()
                 if self.system:
                     self.system = {
                         p: data
@@ -377,6 +397,28 @@ class Timeline:
                     self.skipped = True
             self.fetching = False
         self.refresh()
+
+    def process_track(self, identity: Identity, selected: View) -> Track:
+        """Offer known samples immediately while the lifetime index loads."""
+        with self.lock:
+            if not identity[0] or not identity[2]:
+                index = bisect_left(self.points, position(selected))
+                return Track(((index, index),))
+            track = (
+                self.availability.get(identity, self.points)
+                if self.ready
+                else Track(pending=True)
+            )
+            if not track.pending:
+                return track
+            recent = dict(self.recent)
+            recent[position(selected)] = selected
+            known = Track(pending=True)
+            for point, view in sorted(recent.items()):
+                index = bisect_left(self.points, point)
+                if index < len(self.points) and self.points[index] == point:
+                    known = known.add(index, view, identity)
+            return known.combine(track)
 
     def scale(self, tip: Point, selected: Point | None) -> tuple[int, int]:
         with self.lock:

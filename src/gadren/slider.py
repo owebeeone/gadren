@@ -8,13 +8,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from grip_pyrolyze import use_grip
-from pyrolyze.api import pyrolyze, use_state
+from pyrolyze.api import pyrolyze, use_effect, use_memo, use_state
 from pyrolyze.motion import Motion
 from pyrolyze_qt6.generated_library import PySide6UiLibrary as Q
 from PySide6.QtCore import QMargins, Qt
 from PySide6.QtWidgets import QSizePolicy
 
 from .appearance import label_style, mix
+from .availability import Track
+from .qt_track import ObservationTrack
 
 if TYPE_CHECKING:
     from gryth_pyrolyze.appearance import Appearance, Theme
@@ -75,9 +77,16 @@ def HistoryRow(
     # under the pointer halfway through a drag.
     drag, set_drag = use_state(cast("tuple[Item, int] | None", None))
     active = drag[0] if drag else slider
-    count, back = cast(tuple[int, int], active.value)
+    values = cast(tuple[int, int] | tuple[int, int, Track], active.value)
+    count, back = values[:2]
+    track = values[2] if len(values) == 3 else None
     position = drag[1] if drag else -back
     theme = appearance.palette
+    painter = use_memo(lambda: ObservationTrack(), deps=())
+    use_effect(
+        lambda: painter.present(track, theme, position),
+        deps=(painter, active, theme, position),
+    )
     z = appearance.zoom
     diameter = 2 * max(9, round(11 * z))
     font = max(9, round(1.3 * z * appearance.font_scale))
@@ -93,6 +102,11 @@ def HistoryRow(
             Qt.Orientation.Horizontal,
             objectName=slider.id,
             accessibleName=slider.label,
+            toolTip="Solid · observed   Dashed · unavailable   Amber mark · confirmed exit"
+            if track
+            else slider.label,
+            on_mount=painter.attach,
+            on_unmount=painter.detach,
             minimumHeight=diameter,
             minimum=-count,
             maximum=0,

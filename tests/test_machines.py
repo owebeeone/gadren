@@ -335,7 +335,11 @@ def exercise(root: Path) -> None:
             assert not {"grace", "force"}.intersection(info)
             invoke(info["timeline"], 0)
             desk.delivery.drain()
-            assert "absent" in {i.id for i in inspector_form(prior)}
+            # The same PID in another lifetime is outside this Inspector's range.
+            assert (
+                "Previous" in {i.id: i for i in inspector_form(prior)}["process"].label
+            )
+            assert not info["step-forward"].enabled
             invoke(controls()["timeline"], 0)
             result = controls()["results"].value
             assert (

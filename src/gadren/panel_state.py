@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from gryth_pyrolyze.binding import Binding
 
     from ._types import LiveUpdate, Point, ProcessDetails, SearchResult
+    from .availability import Track
+    from .backfill import Identity
     from .live import Live
     from .model import Row
 
@@ -173,12 +175,31 @@ class State:
         assert self.worker is not None
         self.worker.submit(target, debounce=debounce)
 
-    def step(self, tip: Point, direction: int) -> None:
+    def navigate(
+        self, tip: Point, count: int, back: int, track: Track | None, direction: int = 0
+    ) -> None:
+        if track is not None:
+            index = track.nearest(count - back, direction)
+            if index is None:
+                return
+            back = count - index
+            if (
+                back
+                and self.history
+                and not self.loading
+                and position(self.history) == self.source.timeline.target(tip, back)
+            ):
+                return
+        self.slide(tip, back, debounce=not direction)
+
+    def step(self, tip: Point, direction: int, track: Track | None = None) -> None:
         # Resolve from the pending destination too, so fast repeated clicks
         # advance once each while the worker is still reading the first one.
         selected = self.target or (position(self.history) if self.history else None)
         count, back = self.source.timeline.scale(tip, selected)
-        self.slide(tip, min(count, max(0, back + direction)), debounce=False)
+        self.navigate(
+            tip, count, min(count, max(0, back + direction)), track, -direction
+        )
 
     def finish(self, future: Future[SearchResult]) -> None:
         assert self.worker is not None
@@ -271,7 +292,9 @@ def _state(tab: Binding) -> State:
     return s
 
 
-def _header(s: State) -> tuple[View | None, list[Item]]:
+def _header(
+    s: State, identity: Identity | None = None
+) -> tuple[View | None, list[Item]]:
     if s.blocked and s.loading:
         return None, [Item("loading", "heading", "Loading history…")]
     if s.blocked:
@@ -302,10 +325,13 @@ def _header(s: State) -> tuple[View | None, list[Item]]:
         selected = s.target or (position(s.history) if s.history else None)
         timeline = s.source.timeline
         count, back = timeline.scale(tip, selected)
+        track = timeline.process_track(identity, v).through(count) if identity else None
+        previous = track.nearest(count - back - 1, -1) if track else None
+        following = track.nearest(count - back + 1, 1) if track else None
         text = f"{back:,} back" if back else "Current"
         if s.loading:
             text = f"Loading…  −{back:,}" if s.target else "Loading…"
-        elif not timeline.ready:
+        elif not timeline.ready or (track and track.pending):
             text = "Indexing…"
         items.extend(
             [
@@ -313,8 +339,8 @@ def _header(s: State) -> tuple[View | None, list[Item]]:
                     "step-back",
                     "button",
                     "‹",
-                    lambda: s.step(tip, 1),
-                    enabled=back < count,
+                    lambda: s.step(tip, 1, track),
+                    enabled=back < count and (track is None or previous is not None),
                     row="timeline",
                     weight=0.48,
                 ),
@@ -322,9 +348,9 @@ def _header(s: State) -> tuple[View | None, list[Item]]:
                     "timeline",
                     "slider",
                     "Process history in samples",
-                    lambda n: s.slide(tip, n),
-                    (count, back),
-                    enabled=count > 0,
+                    lambda n: s.navigate(tip, count, n, track),
+                    (count, back, track) if track else (count, back),
+                    enabled=count > 0 and (track is None or bool(track.runs)),
                     row="timeline",
                     weight=3.3,
                 ),
@@ -332,8 +358,8 @@ def _header(s: State) -> tuple[View | None, list[Item]]:
                     "step-forward",
                     "button",
                     "›",
-                    lambda: s.step(tip, -1),
-                    enabled=back > 0,
+                    lambda: s.step(tip, -1, track),
+                    enabled=back > 0 and (track is None or following is not None),
                     row="timeline",
                     weight=0.48,
                 ),
@@ -346,6 +372,20 @@ def _header(s: State) -> tuple[View | None, list[Item]]:
                 ),
             ]
         )
+        if track and track.exits:
+            exit_point = timeline.target(tip, count - track.exits[-1])
+            if exit_point:
+                items.append(
+                    Item("confirmed-exit", "hint", "Exited · " + when(exit_point[0]))
+                )
+        if track and track.partial:
+            items.append(
+                Item(
+                    "availability-error",
+                    "hint",
+                    "Some observation times are unavailable.",
+                )
+            )
         if s.history and not back:
             items.append(
                 Item("return", "button", "Return to current", lambda: s.seek(0))
