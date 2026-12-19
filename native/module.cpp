@@ -8,8 +8,9 @@ namespace {
 struct Native : gadren::WireTraits {
     using Source = gadren::Platform<Native>;
 
-    static void sleep_until(Clock::time_point deadline) {
-        std::this_thread::sleep_until(deadline);
+    static void wait_until(std::condition_variable &changed, std::unique_lock<std::mutex> &lock,
+                           Clock::time_point deadline, const bool &closed) {
+        changed.wait_until(lock, deadline, [&] { return closed; });
     }
 };
 
@@ -55,7 +56,8 @@ PyObject *create(PyObject *, PyObject *args) {
     }
 }
 
-PyObject *collect(PyObject *obj, std::optional<Native::Interval> interval) {
+PyObject *collect(PyObject *obj, std::optional<Native::Interval> interval,
+                  Native::Capacity capacity = Native::default_capacity) {
     auto *session = resolve(obj);
     if (!session) {
         return nullptr;
@@ -71,7 +73,7 @@ PyObject *collect(PyObject *obj, std::optional<Native::Interval> interval) {
             if (interval) {
                 Native::Source::binary_output();
                 gadren::Output<Native> sink;
-                session->engine.stream(*interval, sink);
+                session->engine.stream(*interval, sink, capacity);
             } else {
                 bytes = session->engine.sample().encoded_bytes();
             }
@@ -93,10 +95,11 @@ PyObject *sample(PyObject *, PyObject *obj) {
 PyObject *stream(PyObject *, PyObject *args) {
     PyObject *obj = nullptr;
     int milliseconds = 0;
-    if (!PyArg_ParseTuple(args, "Oi", &obj, &milliseconds)) {
+    auto capacity = Native::default_capacity;
+    if (!PyArg_ParseTuple(args, "Oi|i", &obj, &milliseconds, &capacity.value)) {
         return nullptr;
     }
-    return collect(obj, Native::Interval{milliseconds});
+    return collect(obj, Native::Interval{milliseconds}, capacity);
 }
 
 PyMethodDef methods[] = {{"create", create, METH_VARARGS, nullptr},

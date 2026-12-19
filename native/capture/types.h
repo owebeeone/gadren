@@ -28,6 +28,9 @@ struct WireTraits {
     using Pid = Quantity<struct ProcessTag>;
     using Birth = Quantity<struct BirthTag>;
     using Sequence = Quantity<struct SequenceTag>;
+    using Capacity = Quantity<struct SampleCapacityTag, int>;
+    static constexpr Capacity default_capacity{8};
+    static constexpr Capacity max_capacity{256};
     using Ticks = Quantity<struct TickTag>;
     using Account = Quantity<struct AccountTag, unsigned>;
     using Duration = std::chrono::nanoseconds;

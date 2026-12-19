@@ -19,6 +19,7 @@ from .feed import Monitor
 from .history import READ_ERRORS, LiveStatus, Recording
 from .live import Live
 from .panel_state import host_label
+from .protocol import MAX_BUFFER
 from .recording_schema import DATABASE
 from .records import set_changes
 from .remote import check_source
@@ -74,6 +75,10 @@ def save(
                     concept.define_property(
                         "collector_path", PropertyType.STRING, False
                     )
+            if machine is not None:
+                directory.ensure_buffer_field(
+                    handle, "Machine" if legacy else "Connection"
+                )
             if key:
                 record = handle.record(key)
                 if (
@@ -151,6 +156,7 @@ class Editor:
     environment: str
     collector_path: str
     interval: str
+    buffer_samples: str
     metrics: bool
 
     def machine(self) -> Machine:
@@ -166,12 +172,19 @@ class Editor:
                 raise ValueError
         except ValueError:
             raise ValueError("Sample interval must be 250–60000 ms.") from None
+        try:
+            capacity = int(self.buffer_samples)
+            if not 1 <= capacity <= MAX_BUFFER:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"Sample buffer must be 1–{MAX_BUFFER}.") from None
         return msgspec.structs.replace(
             m,
             host=host,
             environment=env,
             collector_path=path,
             interval_ms=interval,
+            buffer_samples=capacity,
             metrics_only=self.metrics,
             version=m.version if same_source else "",
             machine_id=m.machine_id if self.key else uuid.uuid4().hex,
@@ -277,7 +290,7 @@ def connection_info(machine: Machine) -> str:
         info += f" · {machine.collector_path}"
     elif machine.environment:
         info += f" · {machine.environment}"
-    return f"{machine.interval_ms} ms · {info}"
+    return f"{machine.interval_ms} ms · buffer {machine.buffer_samples} · {info}"
 
 
 class MachinePanel(MachineDirectory):
@@ -301,6 +314,7 @@ class MachinePanel(MachineDirectory):
             machine.environment,
             machine.collector_path,
             str(machine.interval_ms),
+            str(machine.buffer_samples),
             machine.metrics_only,
         )
 
@@ -326,6 +340,7 @@ class MachinePanel(MachineDirectory):
                 ("collector_path", "Remote collector path · blank for PATH"),
                 ("environment", "Managed environment ID · instead of a path"),
                 ("interval", "Sample interval (ms)"),
+                ("buffer_samples", f"Buffered samples (1–{MAX_BUFFER})"),
             ):
                 yield Item(key + "-label", "label", label)
                 yield Item(

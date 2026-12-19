@@ -29,6 +29,8 @@ def test_installed_monitor(tmp_path: Path, source: str) -> None:
         "--metrics-only",
         "--count",
         "3",
+        "--buffer-samples",
+        "2",
         "--interval",
         "0.25",
     ]
@@ -74,6 +76,7 @@ def test_installed_monitor(tmp_path: Path, source: str) -> None:
         assert resumed != name
         with Reader(root, resumed) as reader:
             assert reader.read().machine.collector_path == env["EXPECTED"]
+            assert reader.read().machine.buffer_samples == 2
     with Reader(root, sessions(root)[0]) as reader:
         v = reader.read()
         assert v.status == "stopped"

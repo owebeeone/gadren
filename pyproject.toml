@@ -32,6 +32,7 @@ test = ["pytest>=8", "tree-sitter>=0.25", "tree-sitter-cpp>=0.23"]
 gadren = "gadren.cli:main"
 
 [project.entry-points."gryth.plugins"]
+assistance = "gadren.assistance:plugin"
 processes = "gadren.desktop:processes"
 inspector = "gadren.desktop:inspector"
 graph = "gadren.desktop:graph"
@@ -57,5 +58,5 @@ module = ["gryth.*", "gryth_pyrolyze.*", "gyldan_core.*", "gyldan_shared.*"]
 follow_untyped_imports = true
 
 [[tool.mypy.overrides]]
-module = ["psutil", "taut.*", "taut_shape.*"]
+module = ["psutil", "glial.*", "taut.*", "taut_shape.*"]
 ignore_missing_imports = true

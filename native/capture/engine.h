@@ -3,6 +3,9 @@
 #include "types.h"
 #include <algorithm>
 #include <concepts>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
 #include <thread>
 
 namespace gadren {
@@ -131,30 +134,87 @@ template <class Traits> class Engine {
         return result;
     }
 
-    template <class Sink> void stream(typename Traits::Interval period, Sink &sink) {
+    template <class Sink>
+    void stream(typename Traits::Interval period, Sink &sink,
+                typename Traits::Capacity capacity = Traits::default_capacity) {
         if (period < Traits::minimum || period > Traits::maximum) {
             throw std::invalid_argument("invalid interval");
         }
-        auto deadline = Clock::now();
-        while (true) {
-            const auto seq = sequence;
-            const auto bytes = sample().encoded_bytes();
-            const std::string_view payload(reinterpret_cast<const char *>(bytes.data()),
-                                           bytes.size());
-            const auto parts = static_cast<long long>((bytes.size() + chunk_size - 1) / chunk_size);
-            if (parts > max_parts) {
-                throw std::length_error("too many parts");
+        if (capacity.value <= 0 || capacity > Traits::max_capacity) {
+            throw std::invalid_argument("invalid sample buffer");
+        }
+
+        struct Frame {
+            Sequence seq;
+            std::vector<unsigned char> bytes;
+        };
+
+        std::deque<Frame> pending;
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool closed = false;
+        std::exception_ptr failure;
+        std::thread producer([&] {
+            try {
+                std::unique_lock lock(mutex);
+                auto deadline = Clock::now();
+                while (true) {
+                    changed.wait(lock, [&] {
+                        return closed || pending.size() < static_cast<std::size_t>(capacity.value);
+                    });
+                    if (!closed) {
+                        Traits::wait_until(changed, lock, deadline, closed);
+                    }
+                    if (closed) {
+                        return;
+                    }
+                    lock.unlock();
+                    deadline = Clock::now() + period;
+                    const auto seq = sequence;
+                    auto bytes = sample().encoded_bytes();
+                    lock.lock();
+                    pending.push_back({seq, std::move(bytes)});
+                    changed.notify_one();
+                }
+            } catch (...) {
+                std::lock_guard lock(mutex);
+                failure = std::current_exception();
+                changed.notify_one();
             }
-            for (long long part = 0; part < parts; ++part) {
-                typename Traits::Part message{epoch, seq.value, part, parts,
-                                              payload.substr(part * chunk_size, chunk_size)};
-                sink.write(message);
+        });
+        try {
+            while (true) {
+                std::unique_lock lock(mutex);
+                changed.wait(lock, [&] { return failure || !pending.empty(); });
+                if (pending.empty()) {
+                    std::rethrow_exception(failure);
+                }
+                auto frame = std::move(pending.front());
+                pending.pop_front();
+                lock.unlock();
+                changed.notify_one();
+                const auto &bytes = frame.bytes;
+                const std::string_view payload(reinterpret_cast<const char *>(bytes.data()),
+                                               bytes.size());
+                const auto parts =
+                    static_cast<long long>((bytes.size() + chunk_size - 1) / chunk_size);
+                if (parts > max_parts) {
+                    throw std::length_error("too many parts");
+                }
+                for (long long part = 0; part < parts; ++part) {
+                    typename Traits::Part message{epoch, frame.seq.value, part, parts,
+                                                  payload.substr(part * chunk_size, chunk_size)};
+                    sink.write(message);
+                }
             }
-            deadline += period;
-            if (Clock::now() >= deadline + period) {
-                throw std::runtime_error("sampling overrun");
+        } catch (...) {
+            {
+                std::lock_guard lock(mutex);
+                closed = true;
             }
-            Traits::sleep_until(deadline);
+            changed.notify_one();
+            producer.join();
+            throw;
         }
     }
 };

@@ -17,13 +17,31 @@ struct Simulation : gadren::WireTraits {
 
     using Wall = Clock;
 
-    static void sleep_until(Clock::time_point deadline) {
-        Clock::current = deadline;
+    static void wait_until(std::condition_variable &, std::unique_lock<std::mutex> &,
+                           Clock::time_point deadline, const bool &) {
+        Clock::current = std::max(Clock::current, deadline);
     }
 
+    struct Progress {
+        std::mutex lock;
+        std::condition_variable changed;
+        Sequence reads{};
+        Capacity limit;
+    };
+
     struct Source {
+        Progress *progress = nullptr;
+
         void read(gadren::Inventory<Simulation> &frame) {
             const auto tick = frame.batch.seq;
+            if (progress) {
+                std::lock_guard guard(progress->lock);
+                if (tick == progress->limit.value + 3) {
+                    throw std::runtime_error("source failed");
+                }
+                ++progress->reads.value;
+                progress->changed.notify_one();
+            }
             frame.batch.total = 1024;
             frame.cores.push_back({{tick}, {tick * 2}});
             constexpr auto reuse = 2;
@@ -77,5 +95,51 @@ TEST(NativeCapture, ReuseAndCounterLoss) {
     gadren::Engine<Simulation> engine("fixture");
     Receiver receiver;
     EXPECT_THROW(engine.stream(1s, receiver), Done);
+}
+
+struct BlockedWriter {
+    Simulation::Progress &progress;
+    Simulation::Sequence received{};
+    bool fail = false;
+
+    void write(const Simulation::Part &part) {
+        const auto result = Simulation::Batch::try_decode(part.data);
+        ASSERT_TRUE(result);
+        const auto &batch = result.value;
+        EXPECT_EQ(batch.seq, received.value);
+        EXPECT_EQ(batch.base, batch.seq - 1);
+        EXPECT_EQ(batch.clock,
+                  std::chrono::duration_cast<Simulation::Duration>((batch.seq + 1) * 1s).count());
+        if (received == Simulation::initial) {
+            std::unique_lock lock(progress.lock);
+            const auto full = progress.limit.value + 1;
+            EXPECT_TRUE(
+                progress.changed.wait_for(lock, 2s, [&] { return progress.reads.value >= full; }));
+            EXPECT_FALSE(
+                progress.changed.wait_for(lock, 50ms, [&] { return progress.reads.value > full; }));
+            if (fail) {
+                throw Done{};
+            }
+        }
+        ++received.value;
+    }
+};
+
+TEST(NativeCapture, FullQueueResumeAndFailure) {
+    for (const Simulation::Capacity capacity : {Simulation::Capacity{1}, Simulation::Capacity{4}}) {
+        for (const bool fail : {true, false}) {
+            Simulation::Clock::current = Simulation::Clock::time_point{1s};
+            Simulation::Progress progress;
+            progress.limit = capacity;
+            gadren::Engine<Simulation> engine("fixture", Simulation::Source{&progress});
+            BlockedWriter sink{progress, {}, fail};
+            if (fail) {
+                EXPECT_THROW(engine.stream(1s, sink, capacity), Done);
+            } else {
+                EXPECT_THROW(engine.stream(1s, sink, capacity), std::runtime_error);
+                EXPECT_EQ(sink.received.value, capacity.value + 3);
+            }
+        }
+    }
 }
 } // namespace
