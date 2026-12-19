@@ -8,6 +8,8 @@ This is a local development build. PyPI publication, full platform qualification
 and the CPU acceptance gates are outstanding. See
 [implementation and measurements](dev-docs/ImplementationStatus.md).
 
+See [local Glade assistance](dev-docs/GladeAssistance.md) for the opt-in Gryth plugin and MCP setup.
+
 ## Start here
 
 From this repository, build for CPython 3.12 or later with CMake 3.26 or newer.

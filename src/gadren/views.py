@@ -137,3 +137,10 @@ def Machines(tab: Binding) -> None:
 @pyrolyze
 def SystemGraph(tab: Binding) -> None:
     TaskPanel(tab, None, "gadren.frame")
+
+
+@pyrolyze
+def Assistance(tab: Binding) -> None:
+    from .assistance import FRAME, form
+
+    TaskPanel(tab, form, FRAME)
