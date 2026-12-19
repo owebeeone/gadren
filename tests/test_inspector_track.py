@@ -118,6 +118,11 @@ def exercise(root: Path, panel: str) -> None:
             # The last good reading remains selected after an observed exit.
             next_sample = sample(5, replacement)
             rec.append(difference(last, next_sample), "boot", start + 8)
+            # The committed history check can temporarily replace the
+            # panel with its loading view. Reacquire the mounted control.
+            wait(lambda: page.has("confirmed-exit") and page.has("timeline"))
+            slider = page.control("timeline")
+            assert isinstance(slider, QSlider)
             wait(
                 lambda: slider.minimum() == -8 and at(7) and page.has("confirmed-exit")
             )

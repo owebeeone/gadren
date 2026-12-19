@@ -406,3 +406,46 @@ def test_buffer_limits_distinguish_connections() -> None:
     first = connection_info(Machine(buffer_samples=1))
     second = connection_info(Machine(buffer_samples=256))
     assert first != second and "buffer 1" in first and "buffer 256" in second
+
+
+@pytest.mark.parametrize(
+    ("code", "message"), [(127, "Cannot start Gadren"), (255, "SSH failed")]
+)
+def test_retry_without_subscription(
+    tmp_path: Path, monkeypatch: MonkeyPatch, code: int, message: str
+) -> None:
+    command = [sys.executable, "-c", f"raise SystemExit({code})"]
+    monkeypatch.setattr("gadren.feed.ssh", lambda *args: command.copy())
+    save(tmp_path, "", None, Machine(host="demo.invalid", metrics_only=True))
+    with Recorder(tmp_path, Machine(metrics_only=True)) as home:
+        sources = Sources(Live(tmp_path, home.name), False)
+        try:
+            panel = LauncherPanel(sources)
+            panel.choose("demo.invalid")
+            [key] = panel.profiles
+            tab = cast("Binding", SimpleNamespace())
+            invoke(next(item for item in panel.form(tab) if item.id == "start-" + key))
+            monitor = sources.owned[key]
+            deadline = time.monotonic() + 10
+            while not monitor.retry_status and time.monotonic() < deadline:
+                time.sleep(0.02)
+            panel.refresh()
+            assert any(
+                item.id == "retry-" + key and message in item.label
+                for item in panel.form(tab)
+            )
+            command[:] = [
+                sys.executable,
+                "-m",
+                "gadren.cli",
+                "collect",
+                "--protocol",
+                "2",
+            ]
+            while monitor.retry_status and time.monotonic() < deadline:
+                time.sleep(0.02)
+            panel.refresh()
+            assert not monitor.retry_status
+            assert not any(item.id == "retry-" + key for item in panel.form(tab))
+        finally:
+            sources.close()

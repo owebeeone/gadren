@@ -129,11 +129,11 @@ class LauncherPanel(MachineDirectory):
     def monitor(self, key: str, machine: Machine) -> Iterator[Item]:
         if key in self.sources.owned:
             monitor = self.sources.owned[key]
-            run = next((r for r in self.recordings if r.name == monitor.name), None)
+            retry = monitor.retry_status
             if monitor.error:
                 yield Item("error-" + key, "hint", monitor.error)
-            elif run and run.state.status.startswith("gap ·"):
-                yield Item("retry-" + key, "hint", run.state.status)
+            elif retry:
+                yield Item("retry-" + key, "hint", retry)
             yield Item(
                 "stop-" + key,
                 "button",

@@ -63,7 +63,7 @@ class Reader(AbstractContextManager["Reader"]):
         self._revision = -1
         self.retained: set[str] | None = None
         self.children: dict[str, CoreHandle] = {}
-        self.links: dict[tuple[str, str, int, int], tuple[str, ...]] = {}
+        self.links: dict[tuple[str, str, int, int], tuple[int, tuple[str, ...]]] = {}
         self._tip: CoreHandle | None = None
         self._committed: CoreHandle | None = None
         self.data: CoreHandle | None = None
@@ -509,7 +509,9 @@ class Reader(AbstractContextManager["Reader"]):
             rules.append(graph.Rule("directory", graph.Scan("Folder")))
         selection = graph.Selection(tuple(rules))
         async with (
-            self.catalog.open_changes(self._lease.session.database_id(), interval=0.5) as changes,
+            self.catalog.open_changes(
+                self._lease.session.database_id(), interval=0.5
+            ) as changes,
             aclosing(graph.watch_selection(changes, self.h, selection)) as events,
         ):
             async for _ in events:

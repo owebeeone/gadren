@@ -104,9 +104,7 @@ class CatalogIndex:
                         (d for d in catalog.databases() if d.name == DATABASE), None
                     )
                     changes = (
-                        stack.enter_context(changes_for(catalog))
-                        if info
-                        else None
+                        stack.enter_context(changes_for(catalog)) if info else None
                     )
                     self._publish(directory(self.root))
                     while not self.stop.is_set() and not self.update.is_set():

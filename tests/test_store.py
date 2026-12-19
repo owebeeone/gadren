@@ -18,7 +18,9 @@ if TYPE_CHECKING:
     from gadren.recording_schema import State as RecordingState
 
 
-def test_creation_durability(monkeypatch: MonkeyPatch, caplog: LogCaptureFixture) -> None:
+def test_creation_durability(
+    monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -28,7 +30,9 @@ def test_creation_durability(monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
 
     catalog = Mock(spec=Catalog)
     db = catalog.create.return_value
-    db.creation_warnings = (CreationWarning("unconfirmed", "ReFS", "", "Sync uncertain"),)
+    db.creation_warnings = (
+        CreationWarning("unconfirmed", "ReFS", "", "Sync uncertain"),
+    )
     monkeypatch.setattr(recording_schema, "sys", SimpleNamespace(platform="win32"))
     recording_schema.create_database(catalog, "test")
     catalog.create.assert_called_once_with(
@@ -258,3 +262,32 @@ def test_graph_windows_use_time_across_recordings(tmp_path: Path) -> None:
         assert [point[0] - now for point, _ in rows] == [-61, -60, -3]
     finally:
         timeline.close()
+
+
+def test_size_rotation_failed_publication(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    import msgspec
+    import pytest
+
+    from gadren import directory
+
+    def interrupted(*args: object) -> None:
+        raise OSError("Main unavailable")
+
+    with Recorder(tmp_path, Machine(bucket=10)) as rec:
+        first = Snapshot(
+            "e", 0, 1, 0, 1, 1, {i: Row(i, 4, "process", 10) for i in range(1, 10)}
+        )
+        second = Snapshot("e", 1, 2, 0, 1, 1, {})
+        third = Snapshot("e", 2, 3, 0, 1, 1, {})
+        rec.append(difference(None, first), "boot", 100)
+        rec.append(difference(first, second), "boot", 110)
+        limit = sum(b.size for b in rec.state.buckets)
+        rec.configure(msgspec.structs.replace(rec.machine, size=limit))
+        monkeypatch.setattr(directory, "publish", interrupted)
+        with pytest.raises(OSError, match="Main unavailable"):
+            rec.append(difference(second, third), "boot", 111)
+    with Reader(tmp_path, rec.name) as reader:
+        assert reader.read().version == 2
+        assert reader.read(at=1).sample

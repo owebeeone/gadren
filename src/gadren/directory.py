@@ -109,15 +109,20 @@ def _open(catalog: Catalog) -> NativeDatabaseSession:
 
 def install(main: CoreHandle) -> None:
     """Install the recording schema or update its handle field on Main."""
+    typed = hasattr(PropertyType, "HANDLE")
     try:
         main.concept_id("Recording")
     except NotThere:
         if main.change != 1:
             raise ValueError("unrecognised Gadren database") from None
     else:
+        if not typed:
+            return
         definition = main.get_concept("Bucket").get_property_definition("handle_id")
         if definition.get_property("property_type").value == "string":
-            definition.set_property("property_type", PropertyValue("handle", PropertyType.STRING))
+            definition.set_property(
+                "property_type", PropertyValue("handle", PropertyType.STRING)
+            )
         return
     main.define_concept("Sample", SAMPLE_FIELDS)
     define_processes(main)
@@ -145,7 +150,7 @@ def install(main: CoreHandle) -> None:
     main.define_concept(
         "Bucket",
         {
-            "handle_id": "handle",
+            "handle_id": "handle" if typed else "string",
             "recording": {
                 "property_type": "concept_instance",
                 "target_concept": "Recording",

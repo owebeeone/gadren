@@ -56,12 +56,14 @@ def main() -> int:
         help="trusted Gadren wheel for the remote platform (install only)",
     )
     source = p.add_mutually_exclusive_group()
-    source.add_argument("--environment", help="managed remote environment ID")
+    source.add_argument(
+        "--environment", help="managed remote environment ID printed by install"
+    )
     source.add_argument(
         "--collector-path",
         type=collector_path,
         metavar="PATH",
-        help="absolute remote path to a preinstalled gadren or gadren.exe",
+        help="absolute remote path to a preinstalled gadren or gadren.exe (default without an environment: gadren on PATH)",
     )
     p.add_argument(
         "--from-session",
@@ -80,10 +82,24 @@ def main() -> int:
         type=positive,
         help=f"desktop/monitor pending samples per stage (1–{MAX_BUFFER}, default 8 or saved value). The monitor negotiates this limit with collect.",
     )
-    p.add_argument("--interval", type=float, help="seconds per sample")
-    p.add_argument("--bucket", type=positive, help="bucket duration in seconds")
-    p.add_argument("--max-age", type=positive, help="retained seconds")
-    p.add_argument("--max-bytes", type=positive, help="retained logical sample bytes")
+    p.add_argument(
+        "--interval", type=float, help="seconds per sample (default 1 or saved value)"
+    )
+    p.add_argument(
+        "--bucket",
+        type=positive,
+        help="bucket duration in seconds (default 3600 or saved value)",
+    )
+    p.add_argument(
+        "--max-age",
+        type=positive,
+        help="retained seconds (default unlimited or saved value)",
+    )
+    p.add_argument(
+        "--max-bytes",
+        type=positive,
+        help="retained logical sample bytes (default unlimited or saved value)",
+    )
     p.add_argument(
         "--metrics-only", action="store_true", help="skip keys and sensitive details"
     )

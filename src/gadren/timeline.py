@@ -533,21 +533,13 @@ class HistoryWorker:
         self.stop = threading.Event()
         timeline = self.source.timeline
         self.generation = timeline.backfill.generation
-        cached = timeline.lookup(point, commit)
-        if cached is not None:
-            if self.system_only and cached.sample:
-                sample = msgspec.structs.replace(cached.sample, rows={}, namespaces={})
-                cached = msgspec.structs.replace(cached, sample=sample, exits={})
-            self.pending = Future()
-            self.pending.set_result((cached, timeline.skipped))
-        else:
-            if self._wake is not None:
-                self._wake.set()
-            self._wake = threading.Event()
-            self.pending = self.pool.submit(
-                self._read, self.stop, point, debounce, commit, self.generation
-            )
-            self.pool.submit(self._expire, self._wake)
+        if self._wake is not None:
+            self._wake.set()
+        self._wake = threading.Event()
+        self.pending = self.pool.submit(
+            self._read, self.stop, point, debounce, commit, self.generation
+        )
+        self.pool.submit(self._expire, self._wake)
         self.pending.add_done_callback(self.deliver)
 
     def _read(
@@ -589,8 +581,17 @@ class HistoryWorker:
             if recording != name and self._reader.metadata()[0].host != host:
                 self._release()
                 return None, False
+            # Even warm seeks must revalidate membership before a delayed
+            # withdrawal notification arrives. Reuse only matching rows.
+            reuse = (
+                None if self.system_only else self.source.timeline.lookup(point, commit)
+            )
             result = self._reader.read(
-                at=version, system_only=self.system_only, history=self.rows, check=check
+                at=version,
+                reuse=reuse,
+                system_only=self.system_only,
+                history=self.rows,
+                check=check,
             )
             check()
             if (

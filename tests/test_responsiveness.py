@@ -196,6 +196,9 @@ def test_history_worker_reader_lifetime(
         try:
             assert seek(rec.name, 5) == 5
             assert seek(rec.name, 4) == 4
+            with Reader(tmp_path, rec.name) as reader:
+                recent = reader.read(at=3)
+                source.timeline.recent[position(recent)] = recent
             assert len(calls) == 1
             owner = calls[0][2]
             assert owner != threading.get_ident()
@@ -205,6 +208,7 @@ def test_history_worker_reader_lifetime(
                 rec.h.remove_from_folder(
                     rec.state.directory, rec.state.buckets[1].entry
                 )
+            assert seek(rec.name, 4) is None
             assert seek(rec.name, 3) is None
             assert calls[-1] == ("close", rec.name, owner)
             assert seek(rec.name, 2) == 2
@@ -275,3 +279,33 @@ def test_superseded_history_read_cannot_publish(
             resume.set()
             worker.close()
             source.timeline.close()
+
+
+def test_reacquired_metrics(tmp_path: Path) -> None:
+    from gadren.process_chart import read_usage
+
+    with (
+        Recorder(tmp_path, Machine(metrics_only=True)) as rec,
+        Reader(tmp_path, rec.name) as reader,
+    ):
+        old = None
+        points: list[Point] = []
+        for i, birth in enumerate((4, 0, 4)):
+            sample = Snapshot(
+                "e",
+                i,
+                i + 1,
+                0,
+                1,
+                1,
+                {3: Row(3, birth, "process", rss=10 + i)},
+            )
+            rec.append(difference(old, sample), "boot", 100 + i)
+            old = sample
+            points.append((100.0 + i, rec.name, i + 1))
+            if birth:
+                identity = ("boot", 3, 4)
+                stop = threading.Event()
+                retained = read_usage(tmp_path, identity, points, stop, session=reader)
+                assert retained[points[-1]]
+                assert retained == read_usage(tmp_path, identity, points, stop)

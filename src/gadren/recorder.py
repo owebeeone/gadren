@@ -241,7 +241,9 @@ class Recorder(AbstractContextManager["Recorder"]):
         rotate = not buckets or start != buckets[-1].start
         # Each independent child needs a baseline, including boundary exits. This estimate is never persisted as a blob.
         charge = len(encode(current if rotate or fresh else batch))
-        if not rotate and m.size and buckets[-1].size + charge > m.size:
+        # If publication must withdraw a bucket, stage the new sample in
+        # an unpublished child so Main makes both changes visible together.
+        if not rotate and m.size and sum(b.size for b in buckets) + charge > m.size:
             rotate = True
             charge = len(encode(current))
         # Logical positions are local to this recording. Status-only commits

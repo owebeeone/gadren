@@ -66,7 +66,8 @@ def save(
         raise ValueError("Connection no longer available.")
     with (
         Lease(catalog, BOOK, writer=lambda: catalog.open(name=BOOK))
-        if legacy else directory.database(catalog)
+        if legacy
+        else directory.database(catalog)
     ) as db:
         handle = directory.acquire(db.get_handle)
         with directory.editing(handle):

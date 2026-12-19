@@ -118,7 +118,7 @@ def read_usage(
         handles = {b.handle for b in state.buckets if b.entry in entries}
         child = None
         ids: tuple[str, ...] = ()
-        for point in points:
+        for point in sorted(points, key=lambda p: p[2], reverse=True):
             stamp, _, version = point
             if stop.is_set():
                 break
@@ -143,11 +143,13 @@ def read_usage(
             fixed = child.at(change)
             if switched:
                 key_id = (bucket.handle, *identity)
-                ids = reader.links.get(key_id, ())
-                if not ids:
+                # An unknown birth can split one identity into several
+                # metrics records. Older snapshots cannot see later links.
+                resolved, ids = reader.links.get(key_id, (-1, ()))
+                if change > resolved:
                     ids = tuple(_metric_ids(fixed, pid, birth, boot))
                     if ids and birth and boot:
-                        reader.links[key_id] = ids
+                        reader.links[key_id] = (change, ids)
             for key in ids:
                 try:
                     metric = fixed.get_instance(key)

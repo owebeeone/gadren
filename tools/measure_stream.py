@@ -29,7 +29,14 @@ def measure(seconds: int) -> None:
     if seconds < 1:
         raise ValueError("measurement must include at least one interval")
     with subprocess.Popen(
-        [sys.executable, "-m", "gadren.cli", "collect", "--protocol", str(protocol.VERSION)],
+        [
+            sys.executable,
+            "-m",
+            "gadren.cli",
+            "collect",
+            "--protocol",
+            str(protocol.VERSION),
+        ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
     ) as child:
@@ -55,7 +62,9 @@ def measure(seconds: int) -> None:
             percent = 100 * consumed / elapsed
             assert view is not None
             print(f"{len(view.rows)} processes, {seconds} intervals in {elapsed:.2f}s")
-            print(f"Collector only {percent:.3f}% of one core, excluding SSH and storage")
+            print(
+                f"Collector only {percent:.3f}% of one core, excluding SSH and storage"
+            )
         finally:
             if child.stdout:
                 child.stdout.close()

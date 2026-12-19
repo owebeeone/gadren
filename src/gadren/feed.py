@@ -284,6 +284,7 @@ class Monitor:
         self.machine = machine
         self.stop = threading.Event()
         self.count = count
+        self.retry_status: str | None = None
         self.error: str | None = None
         self.ready = threading.Event()
         self.name: str | None = None
@@ -352,6 +353,7 @@ class Monitor:
                         if batch == writer.last and writer.continuous:
                             continue
                         writer.append(batch, boot, received)
+                        self.retry_status = None
                         written += 1
                         if batch.seq >= 1:
                             delay = 1
@@ -364,6 +366,7 @@ class Monitor:
                     str(exc) if isinstance(exc, _LaunchFailure) else type(exc).__name__
                 )
                 writer.mark(f"gap · {reason} · retry in {delay}s")
+                self.retry_status = writer.state.status
                 print(
                     self.machine.host or "local", writer.state.status, file=sys.stderr
                 )

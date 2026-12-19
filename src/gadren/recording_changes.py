@@ -20,7 +20,9 @@ if TYPE_CHECKING:
 
 
 @contextmanager
-def changes_for(catalog: Catalog, recording: str | None = None) -> Iterator[ChangeHandle]:
+def changes_for(
+    catalog: Catalog, recording: str | None = None
+) -> Iterator[ChangeHandle]:
     # Catalog.open_changes can only open named handles. The overlay is
     # addressed by UUID and changes on rotation. The monitor holds a lease
     # until its thread stops, even if the originating reader closes first.
@@ -50,7 +52,10 @@ def changes_for(catalog: Catalog, recording: str | None = None) -> Iterator[Chan
             monitor = ChangeMonitor(version, interval=0.5)
             waker.add(monitor)
             with ChangeHandle(
-                monitor, db.database_id(), main.get_id(), include_initial=recording is not None
+                monitor,
+                db.database_id(),
+                main.get_id(),
+                include_initial=recording is not None,
             ) as changes:
                 yield changes
         finally:

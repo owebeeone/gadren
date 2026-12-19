@@ -206,7 +206,8 @@ recordings without conversion.
 
 To find the right data in Admin, select **main**, open **Folder** and
 follow an entry for the machine and time you want. Each **Bucket** links
-to its recording and has a typed `handle_id` link to its overlay. Open the
+to its recording and links to its overlay by UUID in `handle_id`. Gadren uses a string on
+standard Gyldan 0.0.0a15 and upgrades the field to a typed handle when supported. Open the
 handle link in Admin to query **Session**, **Sample**, **Process** and
 **ProcessMetrics**. A recording's `latest_handle` identifies its most
 recently published bucket. Check **Session** on that overlay for its
@@ -341,7 +342,7 @@ separators. Spaces, traversal components, shell expansions and command
 arguments are rejected. The remote command always uses the fixed collector
 arguments. Saved profiles, retries and `--from-session` reuse that path.
 
-If launch fails, check the status in **Machines → Refresh**. Verify that
+If launch fails, check the status in **Launcher → Refresh**. Verify that
 the SSH alias can authenticate without prompting and that the remote
 login can run the selected executable. Configure any non-default key in
 SSH or load it into your SSH agent. Gadren keeps remote stderr out of
