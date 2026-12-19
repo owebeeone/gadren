@@ -13,6 +13,7 @@ import msgspec
 from gyldan_shared import Catalog
 
 from .model import Batch, Row, Snapshot, SystemIO
+from .protocol import DEFAULT_BUFFER, MAX_BUFFER
 from .records import ActiveProcess
 
 if TYPE_CHECKING:
@@ -45,6 +46,7 @@ def create_database(catalog: Catalog, name: str) -> NativeDatabaseSession:
 MACHINE_FIELDS = {
     "host": "string",
     "interval_ms": "number",
+    "buffer_samples": "number",
     "bucket": "number",
     "age": "number",
     "size": "number",
@@ -111,10 +113,13 @@ class Machine(msgspec.Struct, frozen=True):
     metrics_only: bool = False
     machine_id: str = "local"
     collector_path: str = ""
+    buffer_samples: int = DEFAULT_BUFFER
 
     def __post_init__(self) -> None:
         if (
             not 250 <= self.interval_ms <= 60000
+            or type(self.buffer_samples) is not int
+            or not 1 <= self.buffer_samples <= MAX_BUFFER
             or self.bucket <= 0
             or min(self.age, self.size) < 0
         ):

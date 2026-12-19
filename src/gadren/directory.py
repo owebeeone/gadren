@@ -161,11 +161,21 @@ def install(main: CoreHandle) -> None:
     )
 
 
+def ensure_buffer_field(handle: CoreHandle, name: str) -> None:
+    """Upgrade only the concept being written. Old records default to eight."""
+    from gyldan_core import PropertyType
+
+    concept = handle.get_concept(name)
+    if "buffer_samples" not in concept.get_property_definitions():
+        concept.define_property("buffer_samples", PropertyType.NUMBER, False)
+
+
 def register(
     main: CoreHandle, name: str, machine: Machine, state: State
 ) -> tuple[str, str]:
     with editing(main):
         install(main)
+        ensure_buffer_field(main, "Machine")
         # Gadren groups historical and live lists by SSH destination. Connection
         # settings are a per-run snapshot so later edits cannot rewrite history.
         for item in () if main.change == 1 else main.records("Recording"):

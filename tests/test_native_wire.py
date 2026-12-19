@@ -69,7 +69,7 @@ protocol.send = feed.capture = unexpected
 feed.serve(sys.stdin.buffer, sys.stdout.buffer)
 """
     start = io.BytesIO()
-    protocol.start(start, b"", 250)
+    protocol.start(start, b"", 250, buffer_samples=2)
     with subprocess.Popen(
         [sys.executable, "-c", script],
         stdin=subprocess.PIPE,

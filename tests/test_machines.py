@@ -56,9 +56,11 @@ def test_saved_machines(tmp_path: Path) -> None:
     assert original.environment == "a" * 32
     panel.edit(key, original)
     assert panel.editor is not None
+    panel.editor.buffer_samples = "3"
     panel.editor.interval = "500"
     panel.apply(panel.persist)
     updated = saved(tmp_path)[key]
+    assert updated.buffer_samples == 3
     assert updated.interval_ms == 500 and updated.machine_id == original.machine_id
     panel.edit(key, original)
     panel.apply(panel.persist, True)
@@ -77,13 +79,17 @@ def test_saved_preinstalled_path_upgrades_existing_profiles(tmp_path: Path) -> N
         with handle.transaction():
             fields = dict(MACHINE_FIELDS)
             del fields["collector_path"]
+            del fields["buffer_samples"]
             handle.define_concept("Machine", fields)
             data = msgspec.to_builtins(old)
             del data["collector_path"]
+            del data["buffer_samples"]
             key = handle.create_record("Machine", data)
     assert saved(tmp_path) == {key: old}
     profile = msgspec.structs.replace(
-        old, collector_path=str(PurePosixPath("/", "tools", "bin", "gadren"))
+        old,
+        buffer_samples=2,
+        collector_path=str(PurePosixPath("/", "tools", "bin", "gadren")),
     )
     save(tmp_path, key, old, profile)
     assert saved(tmp_path) == {key: profile}

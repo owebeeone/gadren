@@ -162,6 +162,34 @@ For example, a one-day age limit and a 256 MiB logical limit can be combined.
 gadren monitor --metrics-only --interval 1 --bucket 3600 --max-age 86400 --max-bytes 268435456
 ```
 
+### Buffering delayed writes
+
+Use `gadren monitor --interval 1 --buffer-samples 12` or
+`gadren desktop --buffer-samples 12`. In **Machines**, stop the connection,
+edit **Buffered samples**, save and start it again. The range is 1–256
+pending samples per stage. New monitors and older settings default to 8.
+`--from-session` reuses the recorded limit unless you override it.
+
+A local recorder can queue N complete samples in addition to the one
+being written. For example, at one second per sample, an empty eight-slot
+queue can absorb eight more ticks while a commit blocks. SSH uses this
+limit separately at the collector and receiver, with additional buffering
+in the transport. Upgrade both ends for the full behavior. Older protocol
+2 collectors can ignore the setting. Memory use grows with the limit and
+the size of each inventory or delta.
+
+When full, capture waits for space. Pending samples drain in sequence
+with their original source timestamps. Capture resumes on a new cadence
+without synthesizing missed ticks. A delayed viewer can still show stale
+data. A stop or failed write can discard uncommitted samples. An active
+system write must return or fail before its writer can shut down.
+SSH detects EOF and malformed data independently. After startup it allows
+N + 3 sample intervals of silence while waiting for another batch, excluding
+time spent writing locally. A silent connection can therefore take longer
+to time out with a large buffer.
+
+### Inspecting recordings
+
 Open the catalog directory in Gyldan Admin to see the native fields.
 New recordings share one **gadren** database per catalog. Its **main**
 handle owns the schema and a **Folder** per machine, labelled by SSH
