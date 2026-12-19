@@ -290,7 +290,7 @@ def connection_info(machine: Machine) -> str:
         info += f" · {machine.collector_path}"
     elif machine.environment:
         info += f" · {machine.environment}"
-    return f"{machine.interval_ms} ms · {info}"
+    return f"{machine.interval_ms} ms · buffer {machine.buffer_samples} · {info}"
 
 
 class MachinePanel(MachineDirectory):

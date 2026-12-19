@@ -398,3 +398,11 @@ if __name__ == "__main__":
     from pathlib import Path
 
     exercise(Path(sys.argv[1]))
+
+
+def test_buffer_limits_distinguish_connections() -> None:
+    from gadren.machines import connection_info
+
+    first = connection_info(Machine(buffer_samples=1))
+    second = connection_info(Machine(buffer_samples=256))
+    assert first != second and "buffer 1" in first and "buffer 256" in second

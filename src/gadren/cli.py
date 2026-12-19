@@ -78,7 +78,7 @@ def main() -> int:
     p.add_argument(
         "--buffer-samples",
         type=positive,
-        help=f"pending samples per stage (1–{MAX_BUFFER}, default 8 or saved value)",
+        help=f"desktop/monitor pending samples per stage (1–{MAX_BUFFER}, default 8 or saved value). The monitor negotiates this limit with collect.",
     )
     p.add_argument("--interval", type=float, help="seconds per sample")
     p.add_argument("--bucket", type=positive, help="bucket duration in seconds")

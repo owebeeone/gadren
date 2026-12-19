@@ -48,6 +48,7 @@ class Recorder(AbstractContextManager["Recorder"]):
         self.state = State()
         self.current: Snapshot | None = None
         self.last: Batch | None = None
+        self._min_offset_ns: int | None = None
         self.publication: Publication | None = None
         self.epochs: set[str] = set()
         self.active: dict[int, ActiveProcess] = {}
@@ -216,14 +217,18 @@ class Recorder(AbstractContextManager["Recorder"]):
                     raise
                 time.sleep(0.05 * (2**attempt))
 
+    @property
+    def continuous(self) -> bool:
+        return self.state.status in ("recording", "delayed")
+
     def append(self, batch: Batch, boot: str, received: float | None = None) -> None:
-        if self.last == batch and self.state.status == "recording":
+        if self.last == batch and self.continuous:
             return
         old = self.current
         fresh = batch.base == -1
         if fresh and batch.epoch in self.epochs:
             raise ValueError("repeated epoch")
-        if not fresh and (self.state.status != "recording" or boot != self.boot):
+        if not fresh and (not self.continuous or boot != self.boot):
             raise ValueError("new baseline required")
         current = reduce_batch(None if fresh else old, batch)
         now = time.time() if received is None else received
@@ -283,7 +288,18 @@ class Recorder(AbstractContextManager["Recorder"]):
         ):
             total -= buckets.pop(0).size
         state.version = version
-        state.status = "recording"
+        # Keep receipt time for retention. An SSH backlog may keep arriving
+        # regularly while its source clock falls behind. Compare elapsed time
+        # against the least delayed observation in this epoch, including time
+        # spent queued before this append. Only advance the anchor on commit.
+        offset = time.monotonic_ns() - batch.clock
+        anchor = (
+            offset
+            if fresh or self._min_offset_ns is None
+            else min(self._min_offset_ns, offset)
+        )
+        delayed = m.host and offset - anchor > 3 * m.interval_ms * 1_000_000
+        state.status = "delayed" if delayed else "recording"
         state.gaps += int(gap)
         state.received = now
         state.epoch = batch.epoch
@@ -300,6 +316,7 @@ class Recorder(AbstractContextManager["Recorder"]):
         self.state = state
         self.current = current
         self.boot = boot
+        self._min_offset_ns = anchor
         self.last = batch
         self.epochs.add(batch.epoch)
 
@@ -307,7 +324,7 @@ class Recorder(AbstractContextManager["Recorder"]):
         try:
             if exc[0] is None:
                 self.mark("stopped")
-            elif self.state.status == "recording":
+            elif self.continuous:
                 self.mark("storage or capture failed")
         finally:
             self.publication = None

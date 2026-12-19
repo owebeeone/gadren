@@ -12,11 +12,13 @@ from typing import TYPE_CHECKING
 import pytest
 
 from gadren import feed, protocol
-from gadren.model import Snapshot
+from gadren.model import Snapshot, difference
 from gadren.store import Machine
 
 if TYPE_CHECKING:
-    from pytest import MonkeyPatch
+    from pathlib import Path
+
+    from pytest import CaptureFixture, MonkeyPatch
 
 
 class Probe:
@@ -167,3 +169,54 @@ def test_legacy_start_defaults() -> None:
     protocol._push(request, "Start", {"version": 2, "key": b"", "interval_ms": 250})
     request.seek(0)
     assert protocol.read_start(request)["buffer_samples"] == 8
+
+
+def test_remote_backlog_cannot_refresh_live_status(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from gadren import recorder
+    from gadren.store import Reader, Recorder
+
+    clock = Mock(wraps=time)
+    monkeypatch.setattr(recorder, "time", clock)
+    machine = Machine(host="fixture", interval_ms=250, buffer_samples=4)
+    with Recorder(tmp_path, machine) as writer:
+        previous = None
+        # Ten frames at one-second arrivals while the source advances by
+        # 250 ms per frame, followed by FIFO drain and timely progress.
+        with Reader(tmp_path, writer.name) as reader:
+            for seq in range(42):
+                elapsed = max(min(seq, 10) * 1000, seq * 250)
+                clock.monotonic_ns.return_value = (elapsed + 1000) * 1_000_000
+                received = 1000 + elapsed / 1000
+                sample = Snapshot("one", seq, 1 + seq * 250_000_000, 0, 10, 2, {})
+                batch = difference(previous, sample)
+                writer.append(batch, "boot", received)
+                if seq in (0, 1, 2, 10, 36, 37, 41):
+                    if seq == 10:
+                        writer.append(batch, "boot", received)
+                    view = reader.read()
+                    assert view.sample == sample and view.received == received
+                    assert view.live(received) == (seq <= 1 or seq >= 37)
+                    assert not view.gaps
+                previous = sample
+            # A new source clock must not inherit the old offset.
+            writer.mark("gap")
+            writer.append(
+                difference(None, Snapshot("two", 0, 1, 0, 10, 2, {})), "boot", 1011
+            )
+            assert reader.read().live(1011)
+
+
+def test_buffer_help(monkeypatch: MonkeyPatch, capsys: CaptureFixture[str]) -> None:
+    from gadren import cli
+
+    monkeypatch.setattr(sys, "argv", ["gadren", "collect", "--help"])
+    with pytest.raises(SystemExit) as result:
+        cli.main()
+    assert result.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "desktop/monitor" in help_text
+    assert "negotiates this limit with collect" in help_text

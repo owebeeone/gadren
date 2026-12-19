@@ -349,7 +349,7 @@ class Monitor:
                             not key or any(not b.startswith(key_id(key)) for b in blobs)
                         ):
                             raise ValueError("unexpected metadata envelope")
-                        if batch == writer.last and writer.state.status == "recording":
+                        if batch == writer.last and writer.continuous:
                             continue
                         writer.append(batch, boot, received)
                         written += 1

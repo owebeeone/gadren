@@ -188,6 +188,13 @@ N + 3 sample intervals of silence while waiting for another batch, excluding
 time spent writing locally. A silent connection can therefore take longer
 to time out with a large buffer.
 
+SSH also checks how far the source clock has fallen behind since the
+least delayed sample of this connection. Beyond three sample intervals,
+Gadren records the backlog in order with status **delayed**. It becomes
+eligible for live display again when the source catches up and receipt
+time is fresh. This measures added delay within one connection. It cannot
+detect a constant delay already present in the first sample.
+
 ### Inspecting recordings
 
 Open the catalog directory in Gyldan Admin to see the native fields.
