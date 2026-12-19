@@ -15,7 +15,6 @@ from gyldan_shared import Catalog
 from . import directory
 from .model import Batch, reduce_batch
 from .recording_schema import (
-    DATABASE,
     Bucket,
     Machine,
     Publication,
@@ -43,7 +42,7 @@ class Recorder(AbstractContextManager["Recorder"]):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.name = f"gadren-{time.time_ns()}-{uuid.uuid4().hex[:8]}-run"
         self.catalog = Catalog(root)
-        self.db = directory.database(self.catalog)
+        self._lease = directory.database(self.catalog)
         self.machine = machine
         self.state = State()
         self.current: Snapshot | None = None
@@ -57,12 +56,12 @@ class Recorder(AbstractContextManager["Recorder"]):
         self.sample_fields: Fields = {}
         self.data: CoreHandle | None = None
         try:
-            self.h = directory.acquire(self.db.get_handle)
+            self.h = directory.acquire(self._lease.session.get_handle)
             self.machine_id, self.session = directory.register(
                 self.h, self.name, machine, self.state
             )
         except BaseException:
-            self.db.close()
+            self._lease.close()
             raise
 
     def configure(self, machine: Machine) -> None:
@@ -190,9 +189,9 @@ class Recorder(AbstractContextManager["Recorder"]):
                 self._publish(payload, state)
                 return
             except Exception as error:  # Either commit may have lost its reply.
-                self.db.close()
-                self.db = directory.acquire(lambda: self.catalog.open(name=DATABASE))
-                self.h = directory.acquire(self.db.get_handle)
+                self._lease.close(retire=True)
+                self._lease = directory.database(self.catalog, create=False)
+                self.h = directory.acquire(self._lease.session.get_handle)
                 self.data = _resolve(self.h, bucket.handle)
                 fixed = self.data.snapshot(committed=True)
                 if fixed.change == state.child_change:
@@ -328,4 +327,4 @@ class Recorder(AbstractContextManager["Recorder"]):
                 self.mark("storage or capture failed")
         finally:
             self.publication = None
-            self.db.close()
+            self._lease.close()

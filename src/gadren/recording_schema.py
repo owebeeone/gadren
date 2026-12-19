@@ -12,6 +12,7 @@ from weakref import WeakValueDictionary
 import msgspec
 from gyldan_shared import Catalog
 
+from .database import Lease
 from .model import Batch, Row, Snapshot, SystemIO
 from .protocol import DEFAULT_BUFFER, MAX_BUFFER
 from .records import ActiveProcess
@@ -216,7 +217,7 @@ def sessions(root: Path) -> list[str]:
     names = {info.name for info in catalog.databases()}
     runs = [name for name in names if name.startswith("gadren-")]
     if DATABASE in names:
-        with catalog.open(name=DATABASE, read_only=True) as db:
+        with Lease(catalog, DATABASE) as db:
             head = db.get_handle().snapshot(committed=True)
             try:
                 records = head.records("Recording")

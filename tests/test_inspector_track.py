@@ -1,4 +1,4 @@
-"""Inspector navigation on a real recording with two observation windows."""
+"""Inspector and process graph navigation on a real recording with two observation windows."""
 
 from __future__ import annotations
 
@@ -14,15 +14,23 @@ if TYPE_CHECKING:
 
 
 def test_inspector_track(tmp_path: Path) -> None:
+    run_track(tmp_path, "inspector")
+
+
+def test_process_graph_track(tmp_path: Path) -> None:
+    run_track(tmp_path, "graph")
+
+
+def run_track(tmp_path: Path, panel: str) -> None:
     subprocess.run(
-        [sys.executable, __file__, str(tmp_path)],
+        [sys.executable, __file__, str(tmp_path), panel],
         env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
         check=True,
         timeout=25,
     )
 
 
-def exercise(root: Path) -> None:
+def exercise(root: Path, panel: str) -> None:
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QSlider, QStyle, QStyleOptionSlider
@@ -67,7 +75,7 @@ def exercise(root: Path) -> None:
                     if condition():
                         return
                     time.sleep(0.01)
-                raise AssertionError("Inspector did not reach the requested sample")
+                raise AssertionError(f"{panel} did not reach the requested sample")
 
             identity = ("boot", 2345, 8)
             wait(lambda: source.timeline.ready and isinstance(source.latest, View))
@@ -84,6 +92,13 @@ def exercise(root: Path) -> None:
             )
             track = source.timeline.process_track(identity, current)
             assert track.runs == ((1, 2), (5, 7)) and not track.exits, track
+            heading = "process"
+            if panel == "graph":
+                page.click("open-metrics")
+                tab = list(desk.sessions.values())[-1]
+                page = Page(tab)
+                wait(lambda: page.has("detail-plot") and page.has("timeline"))
+                heading = "metric"
             slider = page.control("timeline")
             assert isinstance(slider, QSlider)
             slider.window().show()
@@ -97,7 +112,7 @@ def exercise(root: Path) -> None:
                     and not state.loading
                     and v.received == start + index
                     and slider.value() == index + slider.minimum()
-                    and page.has("process")
+                    and page.has(heading)
                 )
 
             # The last good reading remains selected after an observed exit.
@@ -107,7 +122,7 @@ def exercise(root: Path) -> None:
                 lambda: slider.minimum() == -8 and at(7) and page.has("confirmed-exit")
             )
             assert not page.control("step-forward").isEnabled()
-            assert not page.has("force") and "Worker" in page.control("process").text()
+            assert not page.has("force") and "Worker" in page.control(heading).text()
             assert source.timeline.process_track(identity, current).exits == (8,)
             if path := os.environ.get("GADREN_TRACK_PREVIEW"):
                 host = slider.parentWidget()
@@ -160,7 +175,7 @@ def exercise(root: Path) -> None:
 
 
 if __name__ == "__main__":
-    exercise(Path(sys.argv[1]))
+    exercise(Path(sys.argv[1]), sys.argv[2])
 
 
 def test_track_boundaries(tmp_path: Path) -> None:

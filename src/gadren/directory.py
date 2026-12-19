@@ -12,6 +12,7 @@ import msgspec
 from gyldan_core import HandleEnum, PropertyType, PropertyValue
 from gyldan_core.errors import DatabaseRefused, NotThere, WriterBusy
 
+from .database import Lease
 from .recording_schema import (
     DATABASE,
     MACHINE_FIELDS,
@@ -84,8 +85,13 @@ def editing(main: CoreHandle) -> Iterator[None]:
         yield
 
 
-def database(catalog: Catalog) -> NativeDatabaseSession:
-    return acquire(lambda: _open(catalog))
+def database(catalog: Catalog, *, create: bool = True) -> Lease:
+    def open_writer() -> NativeDatabaseSession:
+        if create:
+            return _open(catalog)
+        return catalog.open(name=DATABASE)
+
+    return acquire(lambda: Lease(catalog, DATABASE, writer=open_writer))
 
 
 def _open(catalog: Catalog) -> NativeDatabaseSession:

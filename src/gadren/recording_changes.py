@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from gyldan_core.changes import ChangeHandle, ChangeMonitor
 from gyldan_shared.changes import _DirectoryWaker
 
+from .database import Lease
 from .directory import directory_state
 from .recording_schema import DATABASE, _entries, _resolve
 
@@ -19,11 +20,11 @@ if TYPE_CHECKING:
 
 
 @contextmanager
-def changes_for(catalog: Catalog, recording: str) -> Iterator[ChangeHandle]:
+def changes_for(catalog: Catalog, recording: str | None = None) -> Iterator[ChangeHandle]:
     # Catalog.open_changes can only open named handles. The overlay is
-    # addressed by UUID and changes on rotation. Give the monitor its own
-    # read session so the viewer never shares a handle across threads.
-    with catalog.open(name=DATABASE, read_only=True) as db:
+    # addressed by UUID and changes on rotation. The monitor holds a lease
+    # until its thread stops, even if the originating reader closes first.
+    with Lease(catalog, DATABASE) as db:
         main = db.get_handle()
         revision = -1
         child: CoreHandle | None = None
@@ -31,6 +32,8 @@ def changes_for(catalog: Catalog, recording: str) -> Iterator[ChangeHandle]:
 
         def version() -> tuple[tuple[str, ...], int]:
             nonlocal revision, child, directory
+            if recording is None:
+                return (), main.change
             if main.change != revision:
                 head = main.snapshot(committed=True)
                 state = directory_state(head, recording)
@@ -47,7 +50,7 @@ def changes_for(catalog: Catalog, recording: str) -> Iterator[ChangeHandle]:
             monitor = ChangeMonitor(version, interval=0.5)
             waker.add(monitor)
             with ChangeHandle(
-                monitor, db.database_id(), main.get_id(), include_initial=True
+                monitor, db.database_id(), main.get_id(), include_initial=recording is not None
             ) as changes:
                 yield changes
         finally:

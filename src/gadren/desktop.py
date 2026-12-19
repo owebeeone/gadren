@@ -56,7 +56,6 @@ def _taps(
     source: Live | Sources,
     seed: Seed,
     *,
-    inspector_only: bool = False,
     system_only: bool = False,
     initial_metric: str | None = None,
 ) -> tuple[Tap, ...]:
@@ -86,6 +85,11 @@ def _taps(
     )
     seed.cleanup(state.worker.close)
     if "pid" in seed.params:
+        state.process_identity = (
+            seed.params.get("boot", ""),
+            seed.params["pid"],
+            seed.params["birth"],
+        )
         state.trend = ProcessTrend(state.worker, seed.ui_guard, refresh)
         seed.cleanup(state.trend.cancel)
 
@@ -108,16 +112,14 @@ def _taps(
         # When a live process disappears keep the last verified observation.
         # A reused PID must never reactivate controls on that historical row.
         if (
-            inspector_only
-            and "pid" in seed.params
+            state.process_identity is not None
             and isinstance(value, View)
             and value.sample
             and not state.history
             and not state.blocked
             and not state.loading
         ):
-            pid, birth = seed.params["pid"], seed.params["birth"]
-            boot = seed.params.get("boot")
+            boot, pid, birth = state.process_identity
             prior = state.latest
             if (
                 isinstance(prior, View)
@@ -228,7 +230,7 @@ def inspector(keys: Keys, *, source: Live | Sources | None = None) -> Plugin:
         "Process Inspector",
         views={"qt6": ProcessInspector},
         link_fields=fields,
-        tab_taps=partial(_taps, source or _default(), inspector_only=True),
+        tab_taps=partial(_taps, source or _default()),
     )
     return Plugin(keys.plugin("gadren.inspector"), tools={INSPECT: tool})
 

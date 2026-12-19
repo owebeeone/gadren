@@ -289,3 +289,100 @@ def test_prolonged_contention_restarts_with_an_explicit_gap(
             assert reader.read(1).received == 3599.0
     finally:
         monitor.close()
+
+
+def test_one_session_for_parallel_monitors_and_live_readers(tmp_path: Path) -> None:
+    """Three independent streams cross two rotations without reopening the database."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from unittest.mock import patch
+
+    from gadren.catalog_index import directory
+    from gadren.recording_changes import changes_for
+
+    gate = Barrier(3, timeout=12)
+
+    def record(host: str) -> None:
+        with (
+            Recorder(tmp_path, Machine(host=host, bucket=2)) as writer,
+            Reader(tmp_path, writer.name) as reader,
+            changes_for(reader.catalog, reader.session) as updates,
+        ):
+            assert reader.h is writer.h
+            assert updates.read_sync(timeout=3) is not None
+            previous = None
+            for i in range(5):
+                gate.wait()
+                sample = Snapshot(host or "local", i, i + 1, 10, 100, 50, {})
+                writer.append(difference(previous, sample), "boot", 100 + i)
+                assert updates.read_sync(timeout=4) is not None
+                assert reader.read().sample == sample
+                if previous is not None:
+                    assert reader.read(1).sample == previous
+                previous = sample
+            assert not reader.metadata()[1].gaps
+
+    with Recorder(tmp_path, Machine(host="anchor")) as anchor:
+        native = anchor._lease.session
+        with (
+            patch.object(Catalog, "open", side_effect=AssertionError("duplicate open")),
+            changes_for(anchor.catalog) as main,
+            ThreadPoolExecutor(max_workers=3) as pool,
+        ):
+            list(pool.map(record, ("pi", "windows", "")))
+            assert main.read_sync(timeout=3) is not None
+            assert len(directory(tmp_path).runs) == 4
+            assert len(sessions(tmp_path)) == 4
+        assert not native.is_closed()
+    assert native.is_closed()
+
+
+def test_shared_readers_only_observe_commits(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    with (
+        Recorder(tmp_path, Machine()) as writer,
+        Reader(tmp_path, writer.name) as reader,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        sample = Snapshot("pi", 0, 1, 10, 100, 50, {})
+        writer.append(difference(None, sample), "boot", 100)
+        assert writer.data is not None
+        with writer.data.transaction():
+            writer.data.set(writer.state.buckets[-1].cursor, "status", "gap")
+            assert pool.submit(reader.read).result(timeout=5).status == "recording"
+        assert reader.read().status == "gap"
+        with writer.h.transaction():
+            writer.h.set(writer.session, "name", "uncommitted")
+            assert pool.submit(sessions, tmp_path).result(timeout=5) == [writer.name]
+        assert sessions(tmp_path) == ["uncommitted"]
+
+
+def test_existing_read_only_session_drains_on_writer_start(tmp_path: Path) -> None:
+    with Recorder(tmp_path, Machine()) as previous:
+        pass
+    with Reader(tmp_path, previous.name) as old:
+        original = old._lease.session
+        assert original.is_read_only()
+        with Recorder(tmp_path, Machine()) as writer:
+            active = writer._lease.session
+            assert original is not active and original.is_read_only()
+            with Reader(tmp_path, writer.name) as current:
+                assert current._lease.session is active
+                assert old.metadata()[1].status == "stopped"
+            assert not active.is_closed()
+        assert active.is_closed()
+    assert original.is_closed()
+
+
+def test_abandoned_reader_releases_last_session(tmp_path: Path) -> None:
+    import gc
+
+    with Recorder(tmp_path, Machine()) as writer:
+        reader = Reader(tmp_path, writer.name)
+        native = reader._lease.session
+    assert not native.is_closed()
+    assert reader.metadata()[1].status == "stopped"
+    del reader
+    gc.collect()
+    assert native.is_closed()

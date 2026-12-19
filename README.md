@@ -221,6 +221,14 @@ commit together in that overlay. Independent machines can record concurrently
 without taking the Main writer lock on each sample. Gadren follows the
 directory across rotations and combines retained runs for the same host.
 
+Within a Gadren process, recorders, live queries, change monitors and
+history readers share a native session per catalog and database. Each
+reader takes committed snapshots. The final user closes the session.
+A viewer on its own opens read-only. If recording starts later, existing
+readers finish on their read-only session and new readers join the writer.
+Commit recovery can also open a replacement while existing users finish.
+Gyldan Admin runs in a separate process with its own session.
+
 In each bucket, each process lifetime has a **Process** record for identity, name and
 protected details, and a **ProcessMetrics** record that links back to it.
 Gadren writes each available metric initially, then changes just the properties

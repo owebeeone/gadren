@@ -11,6 +11,7 @@ import msgspec
 from gyldan_core import PropertyKey, graph
 from gyldan_shared import Catalog
 
+from .database import Lease
 from .directory import acquire, directory_state
 from .model import Snapshot
 from .recording_schema import (
@@ -51,12 +52,12 @@ class Reader(AbstractContextManager["Reader"]):
         self.catalog = Catalog(root)
         database = database_name(name)
         self.shared = database == DATABASE
-        self.db = acquire(lambda: self.catalog.open(name=database, read_only=True))
+        self._lease = acquire(lambda: Lease(self.catalog, database))
         try:
-            self.h = acquire(self.db.get_handle)
+            self.h = acquire(self._lease.session.get_handle)
             self.session, self.machine_id = self._identities()
         except BaseException:
-            self.db.close()
+            self._lease.close()
             raise
         self._directory: State | None = None
         self._revision = -1
@@ -76,13 +77,13 @@ class Reader(AbstractContextManager["Reader"]):
             return self.h.records("Session")[0]["id"], self.h.records("Machine")[0][
                 "id"
             ]
-        for run in self.h.records("Recording"):
+        for run in self.h.snapshot(committed=True).records("Recording"):
             if run["properties"]["name"] == self.name:
                 return run["id"], run["properties"]["machine"]["$ref"]
         raise ValueError("unknown recording")
 
     def child(self, identity: str) -> CoreHandle:
-        """Keep native handles in this reader's thread and database session."""
+        """Cache handle wrappers per reader. Native segment indexes are shared."""
         if identity not in self.children:
             if self.shared and (lookup := getattr(self.h, "child_by_id", None)):
                 self.children[identity] = lookup(identity)
@@ -508,14 +509,14 @@ class Reader(AbstractContextManager["Reader"]):
             rules.append(graph.Rule("directory", graph.Scan("Folder")))
         selection = graph.Selection(tuple(rules))
         async with (
-            self.catalog.open_changes(self.db.database_id(), interval=0.5) as changes,
+            self.catalog.open_changes(self._lease.session.database_id(), interval=0.5) as changes,
             aclosing(graph.watch_selection(changes, self.h, selection)) as events,
         ):
             async for _ in events:
                 yield self.read()
 
     def __exit__(self, *args: object) -> None:
-        self.db.close()
+        self._lease.close()
 
 
 def usage(root: Path, name: str) -> str:

@@ -114,6 +114,7 @@ class State:
             self.metrics = (*self.metrics, key)
 
     worker: HistoryWorker | None = None
+    process_identity: Identity | None = None
     trend: ProcessTrend | None = None
     target: Point | None = None
 
@@ -292,9 +293,7 @@ def _state(tab: Binding) -> State:
     return s
 
 
-def _header(
-    s: State, identity: Identity | None = None
-) -> tuple[View | None, list[Item]]:
+def _header(s: State) -> tuple[View | None, list[Item]]:
     if s.blocked and s.loading:
         return None, [Item("loading", "heading", "Loading history…")]
     if s.blocked:
@@ -325,6 +324,7 @@ def _header(
         selected = s.target or (position(s.history) if s.history else None)
         timeline = s.source.timeline
         count, back = timeline.scale(tip, selected)
+        identity = s.process_identity
         track = timeline.process_track(identity, v).through(count) if identity else None
         previous = track.nearest(count - back - 1, -1) if track else None
         following = track.nearest(count - back + 1, 1) if track else None

@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from gyldan_shared import Catalog
 
+from .database import Lease
 from .history import READ_ERRORS, LiveStatus, Recording
+from .recording_changes import changes_for
 from .recording_schema import DATABASE, Machine, machine_record
 
 if TYPE_CHECKING:
@@ -41,10 +43,10 @@ def directory(root: Path) -> Directory:
     runs = []
     notice = ""
     if BOOK in names:
-        with catalog.open(name=BOOK, read_only=True) as db:
+        with Lease(catalog, BOOK) as db:
             profiles = connections(db.get_handle().snapshot(committed=True), "Machine")
     if DATABASE in names:
-        with catalog.open(name=DATABASE, read_only=True) as db:
+        with Lease(catalog, DATABASE) as db:
             head = db.get_handle().snapshot(committed=True)
             if head.change > 1:
                 if BOOK not in names:
@@ -64,7 +66,7 @@ def directory(root: Path) -> Directory:
         if not name.startswith("gadren-"):
             continue
         try:
-            with catalog.open(name=name, read_only=True) as db:
+            with Lease(catalog, name) as db:
                 head = db.get_handle().snapshot(committed=True)
                 machine = Machine(**head.records("Machine")[0]["properties"])
                 runs.append(Recording(name, machine, LiveStatus("Unverified", 0, 0)))
@@ -102,7 +104,7 @@ class CatalogIndex:
                         (d for d in catalog.databases() if d.name == DATABASE), None
                     )
                     changes = (
-                        stack.enter_context(catalog.open_changes(info.database_id))
+                        stack.enter_context(changes_for(catalog))
                         if info
                         else None
                     )

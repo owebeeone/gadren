@@ -15,6 +15,7 @@ from pyrolyze.desktop import PanelItem as Item
 from . import directory
 from .catalog_index import BOOK, CatalogIndex, connections
 from .catalog_index import directory as read_index
+from .database import Lease
 from .feed import Monitor
 from .history import READ_ERRORS, LiveStatus, Recording
 from .live import Live
@@ -47,11 +48,12 @@ def saved(root: Path) -> dict[str, Machine]:
     source = BOOK if BOOK in names else DATABASE
     if source not in names:
         return {}
-    with catalog.open(name=source, read_only=True) as db:
+    with Lease(catalog, source) as db:
+        head = db.get_handle().snapshot(committed=True)
         concept = "Machine" if source == BOOK else "Connection"
-        if source == DATABASE and db.get_handle().change == 1:
+        if source == DATABASE and head.change == 1:
             return {}
-        return connections(db.get_handle(), concept)
+        return connections(head, concept)
 
 
 def save(
@@ -62,7 +64,10 @@ def save(
     legacy = BOOK in names
     if key and not legacy and DATABASE not in names:
         raise ValueError("Connection no longer available.")
-    with catalog.open(name=BOOK) if legacy else directory.database(catalog) as db:
+    with (
+        Lease(catalog, BOOK, writer=lambda: catalog.open(name=BOOK))
+        if legacy else directory.database(catalog)
+    ) as db:
         handle = directory.acquire(db.get_handle)
         with directory.editing(handle):
             if not legacy:
