@@ -8,10 +8,27 @@ from pathlib import Path
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["host", "bridge"])
-    parser.add_argument("directory", type=Path)
-    parser.add_argument("--port", type=int, default=9199)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Set BRIDGE to the prepared MCP checkout. See dev-docs/GladeAssistance.md "
+        "for installation, gadren desktop --plugin assistance, pairing and cleanup.",
+    )
+    parser.add_argument(
+        "mode",
+        choices=["host", "bridge"],
+        help="host requires GLADE_NODE, WIRE and ASSISTANCE. bridge serves MCP over stdio.",
+    )
+    parser.add_argument(
+        "directory",
+        type=Path,
+        help="New runtime path for host, same existing path for bridge",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=9199,
+        help="Host loopback port (default 9199). Bridge uses the host config.",
+    )
     args = parser.parse_args()
     root = args.directory.resolve()
     config = root / "host" / "config.json"

@@ -263,7 +263,15 @@ class Panel:
 
 
 def form(tab: Binding) -> list[Item]:
-    panel: Panel = tab.read(tab.keys.key(TOOL))
+    panel: Panel | None = tab.read(tab.keys.key(TOOL))
+    if panel is None:
+        return [
+            Item(
+                "assist-unavailable",
+                "hint",
+                "Open assistance in Gadren desktop to share a live recording.",
+            )
+        ]
     connected = panel.connection is not None
     items = [
         Item("assist-title", "heading", "Read-only assistance"),
@@ -279,7 +287,7 @@ def form(tab: Binding) -> list[Item]:
         Item(
             "assist-fields",
             "hint",
-            "Share the current recording’s sample sequence"
+            "Share the desktop startup recording’s sample sequence"
             + (" and system CPU percentage." if panel.cpu else " only."),
         ),
         Item(
@@ -332,7 +340,7 @@ def form(tab: Binding) -> list[Item]:
     return items
 
 
-def plugin(keys: Keys, *, source: Live) -> Plugin:
+def plugin(keys: Keys, *, source: Live | None = None) -> Plugin:
     from .views import Assistance
 
     def taps(seed: Seed) -> tuple[Tap, ...]:
@@ -344,6 +352,16 @@ def plugin(keys: Keys, *, source: Live) -> Plugin:
             revision += 1
             frame.set(revision)
 
+        if source is None:
+            return frame, atom(seed.keys.key(TOOL), initial=None)
+
+        # Live clears its latest sample when the last subscriber leaves.
+        # Keep this tab independent of Process List, even between connections.
+        def keep_live(_update: LiveUpdate) -> None:
+            pass
+
+        source.subscribe(keep_live)
+        seed.cleanup(source.unsubscribe, keep_live)
         panel = Panel(source, seed, refresh)
         seed.cleanup(panel.stop)
         return frame, atom(seed.keys.key(TOOL), initial=panel)

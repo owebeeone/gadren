@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socket
@@ -16,6 +17,19 @@ from typing import Any
 import pytest
 
 HOST = Path(__file__).resolve().parents[1] / "tools" / "assistance_host.py"
+
+
+def test_registered_factory() -> None:
+    pytest.importorskip("gryth_pyrolyze")
+    from gryth_pyrolyze import Desktop
+
+    (factory,) = entry_points(group="gryth.plugins", name="assistance")
+    desktop = Desktop(backend="qt6")
+    try:
+        desktop.add(factory.load())
+        assert not desktop.errors
+    finally:
+        asyncio.run(desktop.shutdown())
 
 
 @pytest.mark.skipif(
@@ -68,7 +82,7 @@ def exercise(root: Path) -> None:
     from gadren.store import Machine, View
 
     (factory,) = entry_points(group="gryth.plugins", name="assistance")
-    monitor = Monitor(root / "recordings", Machine(interval_ms=500, metrics_only=True))
+    monitor = Monitor(root / "recordings", Machine(interval_ms=1000, metrics_only=True))
     name = monitor.start()
     bridge = subprocess.Popen(
         [sys.executable, HOST, "bridge", root], stdin=-1, stdout=-1, text=True
@@ -105,6 +119,7 @@ def exercise(root: Path) -> None:
                 raise AssertionError((panel.status, desk.errors))
 
             desk.host.module.run(native, desk.host, 0.5)
+            (process_list,) = desk.sessions.values()
             (menu,) = [item for item in desk.host.menu() if item.id == TOOL]
             menu.action()
             (tab,) = [t for t in desk.sessions.values() if t.tool_id == TOOL]
@@ -118,6 +133,9 @@ def exercise(root: Path) -> None:
                 )
             )
             assert not call("listSessions")["sessions"]
+            assert "desktop startup recording" in page.control("assist-fields").text()
+            desk.close(process_list.id)
+            wait(lambda: process_list.retired and len(source.callbacks) == 1)
             # A missing host is recoverable without restarting the desktop.
             page.type_text("assist-path", str(root / "missing.json"))
             wait(lambda: isinstance(source.latest, View) and source.latest.live())
@@ -165,7 +183,11 @@ def exercise(root: Path) -> None:
 
             def read() -> dict[str, Any]:
                 response = call("readState", token=token)
-                assert response["status"] == "observed", response
+                assert response["status"] == "observed", (
+                    response,
+                    panel.status,
+                    isinstance(source.latest, View) and source.latest.live(),
+                )
                 return response["payload"]["state"]
 
             assert ad["capabilities"]["actions"] == {}
@@ -211,7 +233,8 @@ def exercise(root: Path) -> None:
             wait(lambda: panel.status.startswith("Connected"))
             worker = panel.connection.thread
             desk.close(tab.id)
-            wait(lambda: not worker.is_alive())
+            wait(lambda: not worker.is_alive() and not source.callbacks)
+            assert source.latest is None
             menu.action()
             (tab,) = [
                 t for t in desk.sessions.values() if t.tool_id == TOOL and not t.retired
