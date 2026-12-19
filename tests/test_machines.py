@@ -52,9 +52,11 @@ def test_saved_machines(tmp_path: Path) -> None:
     assert original.environment == "a" * 32
     panel.edit(key, original)
     assert panel.editor is not None
+    panel.editor.buffer_samples = "3"
     panel.editor.interval = "500"
     panel.apply(panel.persist)
     updated = saved(tmp_path)[key]
+    assert updated.buffer_samples == 3
     assert updated.interval_ms == 500 and updated.machine_id == original.machine_id
     panel.edit(key, original)
     panel.apply(panel.persist, True)
@@ -305,3 +307,11 @@ if __name__ == "__main__":
     from pathlib import Path
 
     exercise(Path(sys.argv[1]))
+
+
+def test_buffer_limits_distinguish_connections() -> None:
+    from gadren.machines import connection_info
+
+    first = connection_info(Machine(buffer_samples=1))
+    second = connection_info(Machine(buffer_samples=256))
+    assert first != second and "buffer 1" in first and "buffer 256" in second

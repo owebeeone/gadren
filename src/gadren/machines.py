@@ -9,12 +9,14 @@ from typing import TYPE_CHECKING
 
 import msgspec
 from gryth import ToolLink
+from gyldan_core import PropertyType
 from pyrolyze.desktop import PanelItem as Item
 
 from .feed import Monitor, destination
 from .history import inventory
 from .live import Live
 from .panel_state import LIST, host_label, when
+from .protocol import MAX_BUFFER
 from .records import set_changes
 from .remote import check_id
 from .store import MACHINE_FIELDS, Catalog, Machine, sessions
@@ -63,6 +65,12 @@ def save(
         with handle.transaction():
             if not exists:
                 handle.define_concept("Machine", MACHINE_FIELDS)
+            elif machine is not None:
+                concept = handle.get_concept("Machine")
+                if "buffer_samples" not in concept.get_property_definitions():
+                    concept.define_property(
+                        "buffer_samples", PropertyType.NUMBER, False
+                    )
             if key:
                 if _machine(handle.record(key)) != previous:
                     raise ValueError("Connection changed. Refresh and try again.")
@@ -130,6 +138,7 @@ class Editor:
     host: str
     environment: str
     interval: str
+    buffer_samples: str
     metrics: bool
 
     def machine(self) -> Machine:
@@ -146,15 +155,29 @@ class Editor:
                 raise ValueError
         except ValueError:
             raise ValueError("Sample interval must be 250–60000 ms.") from None
+        try:
+            capacity = int(self.buffer_samples)
+            if not 1 <= capacity <= MAX_BUFFER:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"Sample buffer must be 1–{MAX_BUFFER}.") from None
         return msgspec.structs.replace(
             m,
             host=host,
             environment=env,
             interval_ms=interval,
+            buffer_samples=capacity,
             metrics_only=self.metrics,
             version=m.version if (host, env) == (m.host, m.environment) else "",
             machine_id=m.machine_id if self.key else uuid.uuid4().hex,
         )
+
+
+def connection_info(machine: Machine) -> str:
+    info = "Metrics only" if machine.metrics_only else "Encrypted details"
+    if machine.environment:
+        info += " · managed"
+    return f"{machine.interval_ms} ms · buffer {machine.buffer_samples} · {info}"
 
 
 class MachinePanel:
@@ -203,6 +226,7 @@ class MachinePanel:
             machine.host,
             machine.environment,
             str(machine.interval_ms),
+            str(machine.buffer_samples),
             machine.metrics_only,
         )
 
@@ -238,6 +262,7 @@ class MachinePanel:
                 ("host", "SSH destination · leave blank for local"),
                 ("environment", "Managed environment ID · optional"),
                 ("interval", "Sample interval (ms)"),
+                ("buffer_samples", f"Buffered samples (1–{MAX_BUFFER})"),
             ):
                 yield Item(key + "-label", "label", label)
                 yield Item(
@@ -324,12 +349,7 @@ class MachinePanel:
 
     def profile_controls(self, key: str, m: Machine) -> Iterator[Item]:
         readonly = self.sources.view_only
-        info = "Metrics only" if m.metrics_only else "Encrypted details"
-        yield Item(
-            "info-" + key,
-            "hint",
-            f"{m.interval_ms} ms · {info}" + (" · managed" if m.environment else ""),
-        )
+        yield Item("info-" + key, "hint", connection_info(m))
         if not readonly:
             if key in self.sources.owned:
                 yield Item(

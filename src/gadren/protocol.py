@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from ._types import Fields
 
 VERSION = 2
+DEFAULT_BUFFER = 8
+MAX_BUFFER = 256
 MAX_FRAME = 1024 * 1024
 MAX_BATCH = 32 * MAX_FRAME
 CHUNK = MAX_FRAME - 4096
@@ -65,6 +67,7 @@ def _schema(
             process_counters=F(5, BOOL, optional=MISSING_OK),
             process_relations=F(6, BOOL, optional=MISSING_OK),
             system_io=F(7, BOOL, optional=MISSING_OK),
+            buffer_samples=F(8, INT, optional=MISSING_OK),
         ),
         Hello=Msg(
             version=F(1, INT),
@@ -192,7 +195,9 @@ def _read(source: IO[bytes], name: str) -> Fields:
         raise ValueError("invalid TAUT frame") from None
 
 
-def start(out: IO[bytes], key: bytes, interval_ms: int) -> None:
+def start(
+    out: IO[bytes], key: bytes, interval_ms: int, buffer_samples: int = DEFAULT_BUFFER
+) -> None:
     _push(
         out,
         "Start",
@@ -204,6 +209,7 @@ def start(out: IO[bytes], key: bytes, interval_ms: int) -> None:
             "process_counters": True,
             "process_relations": True,
             "system_io": True,
+            "buffer_samples": buffer_samples,
         },
     )
 
@@ -216,6 +222,10 @@ def read_start(source: IO[bytes]) -> Fields:
         or not 250 <= cfg["interval_ms"] <= 60000
     ):
         raise ValueError("incompatible startup")
+    if cfg["buffer_samples"] is None:
+        cfg["buffer_samples"] = DEFAULT_BUFFER
+    if not 1 <= cfg["buffer_samples"] <= MAX_BUFFER:
+        raise ValueError("invalid sample buffer")
     return cfg
 
 
@@ -301,7 +311,7 @@ def send(
         )
 
 
-def receive(source: IO[bytes]) -> Batch:
+def receive(source: IO[bytes], *, assembly_timeout: float = 10) -> Batch:
     data = bytearray()
     deadline = 0.0
     for i in range(MAX_PARTS):
@@ -309,7 +319,7 @@ def receive(source: IO[bytes]) -> Batch:
         header = (part["epoch"], part["seq"], part["parts"])
         if not i:
             expected = header
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + assembly_timeout
         if (
             header != expected
             or part["index"] != i

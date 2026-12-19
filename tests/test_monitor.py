@@ -28,6 +28,8 @@ def test_installed_monitor(tmp_path: Path, remote: bool) -> None:
         "--metrics-only",
         "--count",
         "3",
+        "--buffer-samples",
+        "2",
         "--interval",
         "0.25",
     ]
@@ -52,6 +54,7 @@ def test_installed_monitor(tmp_path: Path, remote: bool) -> None:
     assert result.returncode == 0
     with Reader(root, sessions(root)[0]) as reader:
         v = reader.read()
+        assert v.machine.buffer_samples == 2
         assert v.status == "stopped"
         assert v.sample is not None
         assert len(v.sample.rows) > 0 and v.sample.seq == 2

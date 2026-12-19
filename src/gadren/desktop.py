@@ -316,7 +316,11 @@ def mounted(
         desk.add(partial(machines, sources=sources))
         desk.add(settings_plugin)
         for factory in plugins:
-            desk.add(factory)
+            from .assistance import plugin as assistance
+
+            desk.add(
+                partial(assistance, source=source) if factory is assistance else factory
+            )
         desk.open(ToolLink(LIST))
         if not desk.sessions:
             raise RuntimeError("could not start Process List")

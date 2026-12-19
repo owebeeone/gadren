@@ -166,8 +166,13 @@ Never switch host or install software to repair a mismatch automatically.
    with the same epoch, sequence and declared part count. Limit individual
    frames, total assembled bytes, counts and assembly time before allocating.
    Apply only complete ordered sets. Reject oversized input explicitly.
-   Use bounded queues and pipe backpressure. If a producer misses ticks,
-   signal discontinuity and restart rather than silently dropping changes.
+   Use bounded queues and pipe backpressure. The optional protocol 2
+   Start tag 8 sets pending samples per stage (1–256, default 8). Reserve
+   space before sampling. A full queue pauses sampling without losing
+   sequence continuity. Resume from the actual capture time and preserve
+   the source clock and wall time through delivery. Detect silence while
+   awaiting data, excluding local commits. A change in transit lag while
+   draining buffered samples is expected.
 4. **Recover.** On loss, timeout, truncation, invalid sequence, partial
    inventory or failed application, mark the source stale and disable actions.
    Record the gap from the last good sample to the next baseline. If storage
@@ -179,13 +184,16 @@ Never switch host or install software to repair a mismatch automatically.
    A new full inventory replaces current state. Never invent exit times
    or CPU deltas across a gap.
 
-**Freshness proposal.** Start with a three-interval silence deadline. Guard
-against buffered old data too. Bound launch-to-first-sample time separately,
-then compare monotonic elapsed time at source and receiver since that
-baseline. Excess lag invalidates the epoch even if packets keep arriving.
-After invalidation only a fresh baseline can restore live status. Propagate
-staleness to independent viewers through committed status or their own
-deadline if commits stop. Final timeout values need workload tests.
+**Freshness and backpressure.** Guard against both silence and buffered
+old data. Allow 15 seconds for the handshake, then at least 15 seconds for
+the first sample. After that allow N + 3 sample intervals of receiver wait
+per batch, excluding local writes. Compare the source monotonic clock with
+the monitor's monotonic clock at append. Track the smallest offset per SSH
+epoch. If the offset grows by more than three intervals, publish delayed
+status with the sample. Keep its local receipt timestamp and delta chain.
+Timely progress can restore recording status without dropping the backlog.
+An actual gap still requires a new baseline. This relative check cannot
+establish absolute transit time before the first observation.
 
 On initial attachment, resume and each update, a viewer checks the last
 committed sample receipt time against the local monitoring clock and

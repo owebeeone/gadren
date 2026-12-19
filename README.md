@@ -8,6 +8,8 @@ This is a local development build. PyPI publication, full platform qualification
 and the CPU acceptance gates are outstanding. See
 [implementation and measurements](dev-docs/ImplementationStatus.md).
 
+See [local Glade assistance](dev-docs/GladeAssistance.md) for the opt-in Gryth plugin and MCP setup.
+
 ## Start here
 
 From this repository, build for CPython 3.12 or later with a C++17 toolchain
@@ -303,3 +305,36 @@ offline install test. It requires uv with the dependencies cached. The
 performance probe uses temporary storage, live system counters, synthetic
 protected details and an ephemeral key. It runs Qt offscreen by default.
 See [requirements](dev-docs/REQUIREMENTS.md) and [design](dev-docs/GadrenDesign.md).
+
+## Buffering delayed writes
+
+Use `gadren monitor --interval 1 --buffer-samples 12` or
+`gadren desktop --buffer-samples 12`. In **Machines**, stop the connection,
+edit **Buffered samples**, save and start it again. The range is 1–256
+pending samples per stage. New monitors and older settings default to 8.
+`--from-session` reuses the recorded limit unless you override it.
+
+A local recorder can queue N complete samples in addition to the one
+being written. For example, at one second per sample, an empty eight-slot
+queue can absorb eight more ticks while a commit blocks. SSH uses this
+limit separately at the collector and receiver, with additional buffering
+in the transport. Upgrade both ends for the full behavior. Older protocol
+2 collectors can ignore the setting. Memory use grows with the limit and
+the size of each inventory or delta.
+
+When full, capture waits for space. Pending samples drain in sequence
+with their original source timestamps. Capture resumes on a new cadence
+without synthesizing missed ticks. A delayed viewer can still show stale
+data. A stop or failed write can discard uncommitted samples. An active
+system write must return or fail before its writer can shut down.
+SSH detects EOF and malformed data independently. After startup it allows
+N + 3 sample intervals of silence while waiting for another batch, excluding
+time spent writing locally. A silent connection can therefore take longer
+to time out with a large buffer.
+
+SSH also checks how far the source clock has fallen behind since the
+least delayed sample of this connection. Beyond three sample intervals,
+Gadren records the backlog in order with status **delayed**. It becomes
+eligible for live display again when the source catches up and receipt
+time is fresh. This measures added delay within one connection. It cannot
+detect a constant delay already present in the first sample.

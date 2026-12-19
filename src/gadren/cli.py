@@ -8,6 +8,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from .feed import Monitor, destination, serve
+from .protocol import MAX_BUFFER
 from .store import Machine, default_store, sessions
 
 
@@ -66,6 +67,11 @@ def main() -> int:
         help="enable a trusted installed gryth.plugins entry point by name",
     )
     p.add_argument("--backend", choices=("qt6",), help=argparse.SUPPRESS)
+    p.add_argument(
+        "--buffer-samples",
+        type=positive,
+        help=f"desktop/monitor pending samples per stage (1–{MAX_BUFFER}, default 8 or saved value). The monitor negotiates this limit with collect.",
+    )
     p.add_argument("--interval", type=float, help="seconds per sample")
     p.add_argument("--bucket", type=positive, help="bucket duration in seconds")
     p.add_argument("--max-age", type=positive, help="retained seconds")
@@ -78,6 +84,12 @@ def main() -> int:
     )
     p.add_argument("--protocol", type=int, help="binary producer protocol version")
     args = p.parse_args()
+    if args.buffer_samples is not None and (
+        args.buffer_samples > MAX_BUFFER or args.mode not in ("monitor", "desktop")
+    ):
+        p.error(
+            f"--buffer-samples requires monitoring and a value from 1 to {MAX_BUFFER}"
+        )
     if bool(args.wheel) != (args.mode == "install"):
         p.error("--wheel is required exclusively with install")
     if args.mode == "collect":
@@ -165,6 +177,7 @@ def main() -> int:
                 interval_ms=round(args.interval * 1000)
                 if args.interval
                 else saved.interval_ms,
+                buffer_samples=args.buffer_samples or saved.buffer_samples,
                 bucket=args.bucket or saved.bucket,
                 age=args.max_age or saved.age,
                 size=args.max_bytes or saved.size,

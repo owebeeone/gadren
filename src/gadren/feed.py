@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from contextlib import closing, nullcontext
 from importlib.metadata import version
 from pathlib import Path
@@ -55,7 +56,9 @@ def ssh(host: str, command: str) -> list[str]:
     ]
 
 
-def capture(sampler: Sampler, interval_ms: int, stop: Event) -> Iterator[Batch]:
+def capture(
+    sampler: Sampler, interval_ms: int, stop: Event
+) -> Generator[Batch, None, None]:
     if sys.platform == "darwin":
         from .darwin_network import counters
 
@@ -74,16 +77,72 @@ def _samples(
 ) -> Iterator[Batch]:
     previous = None
     period = interval_ms / 1000
-    deadline = time.monotonic()
     while not stop.is_set():
-        if previous is not None and time.monotonic() - deadline >= period:
-            raise TimeoutError("sampling overrun")
-        current = sampler.sample(network() if network else None)
+        # The first network report can block. Anchor the next tick at
+        # inventory capture, after both that read and any queue wait.
+        traffic = network() if network else None
+        deadline = time.monotonic() + period
+        current = sampler.sample(traffic)
         yield difference(previous, current, sampler.touched)
         previous = current
-        deadline += period
         if stop.wait(max(0, deadline - time.monotonic())):
             return
+
+
+def _buffered(
+    sampler: Sampler, interval: int, capacity: int, stop: Event
+) -> Generator[tuple[Batch, float], None, None]:
+    """Reserve space before advancing capture. Writes never hold the queue lock."""
+    pending: deque[tuple[Batch, float]] = deque()
+    changed = threading.Condition()
+    closed = threading.Event()
+    failure: BaseException | None = None
+    finished = False
+
+    def produce() -> None:
+        nonlocal failure, finished
+        try:
+            with closing(capture(sampler, interval, closed)) as samples:
+                while not stop.is_set():
+                    with changed:
+                        changed.wait_for(
+                            lambda: closed.is_set() or len(pending) < capacity
+                        )
+                        if closed.is_set():
+                            return
+                    batch = next(samples, None)
+                    if batch is None:
+                        return
+                    with changed:
+                        pending.append((batch, time.time()))
+                        changed.notify()
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the writer thread
+            failure = exc
+        finally:
+            with changed:
+                finished = True
+                changed.notify()
+
+    thread = threading.Thread(target=produce, name="gadren-capture")
+    thread.start()
+    try:
+        while not stop.is_set():
+            with changed:
+                if not pending:
+                    if finished:
+                        if failure:
+                            raise failure
+                        return
+                    changed.wait(timeout=0.1)
+                    continue
+                item = pending.popleft()
+                changed.notify()
+            yield item
+    finally:
+        with changed:
+            closed.set()
+            changed.notify()
+        thread.join()
 
 
 def serve(source: BinaryIO, out: BinaryIO) -> None:
@@ -93,15 +152,18 @@ def serve(source: BinaryIO, out: BinaryIO) -> None:
     protocol.hello(
         out, sampler.epoch, sampler.boot, version("gadren"), interval, sys.platform
     )
-    for batch in capture(sampler, interval, threading.Event()):
-        protocol.send(
-            out,
-            batch,
-            cores=bool(start["cpu_per_core"]),
-            extended=bool(start["process_counters"]),
-            relations=bool(start["process_relations"]),
-            system_io=bool(start["system_io"]),
-        )
+    with closing(
+        _buffered(sampler, interval, start["buffer_samples"], threading.Event())
+    ) as batches:
+        for batch, _ in batches:
+            protocol.send(
+                out,
+                batch,
+                cores=bool(start["cpu_per_core"]),
+                extended=bool(start["process_counters"]),
+                relations=bool(start["process_relations"]),
+                system_io=bool(start["system_io"]),
+            )
 
 
 def _remote(
@@ -113,13 +175,14 @@ def _remote(
 
         cmd = launcher(machine.environment)
     cmdline = ssh(machine.host, cmd)
-    events: queue.Queue[tuple[Batch | Fields | Exception, float, float]] = queue.Queue(
-        maxsize=8
+    grace = (machine.buffer_samples + 3) * machine.interval_ms / 1000
+    events: queue.Queue[tuple[Batch | Fields | Exception, float]] = queue.Queue(
+        maxsize=machine.buffer_samples
     )
     closed = threading.Event()
 
     def put(item: Batch | Fields | Exception) -> None:
-        stamped = item, time.monotonic(), time.time()
+        stamped = item, time.time()
         while not closed.is_set():
             try:
                 events.put(stamped, timeout=0.1)
@@ -137,12 +200,18 @@ def _remote(
         def pump() -> None:
             try:
                 assert child.stdin is not None and child.stdout is not None
-                protocol.start(child.stdin, key, machine.interval_ms)
+                protocol.start(
+                    child.stdin, key, machine.interval_ms, machine.buffer_samples
+                )
                 child.stdin.close()
                 header = protocol.read_hello(child.stdout, machine.interval_ms)
                 put(header)
                 while not closed.is_set():
-                    put(protocol.receive(child.stdout))
+                    # The sole reader must not pull an extra batch off the pipe.
+                    if events.full():
+                        closed.wait(0.01)
+                        continue
+                    put(protocol.receive(child.stdout, assembly_timeout=max(10, grace)))
             except (OSError, ValueError, EOFError):
                 put(ConnectionError("SSH or TAUT failure"))
 
@@ -151,37 +220,33 @@ def _remote(
         try:
             deadline = time.monotonic() + 15
             header = None
-            origin = None
-            grace = 3 * machine.interval_ms / 1000
+            first = True
             while not stop.is_set():
                 try:
-                    item, arrived, received = events.get(timeout=0.1)
+                    item, received = events.get(timeout=0.1)
                 except queue.Empty:
                     if time.monotonic() > deadline:
                         raise TimeoutError
                     continue
-                if arrived > deadline:
-                    raise TimeoutError
                 if isinstance(item, Exception):
                     raise item
                 if header is None:
                     assert isinstance(item, dict)
                     header = item
+                    deadline = time.monotonic() + max(15, grace)
                     continue
                 assert not isinstance(item, dict)
-                if origin is None and item.base != -1:
+                if first and item.base != -1:
                     raise ValueError("missing initial inventory")
-                if origin is not None and item.base == -1 and item.seq != 0:
+                if not first and item.base == -1 and item.seq != 0:
                     raise ValueError("invalid initial sequence")
                 if item.epoch != header["epoch"]:
                     raise ValueError("unexpected epoch")
-                lag = arrived - item.clock / 1e9
-                if origin is None:
-                    origin = lag
-                if abs(lag - origin) > grace:
-                    raise TimeoutError
-                deadline = arrived + grace
+                first = False
                 yield item, header["boot"], header["build"], received
+                # Only silence while waiting counts. Remote clock offsets vary
+                # as a FIFO drains and local storage may itself block indefinitely.
+                deadline = time.monotonic() + grace
         finally:
             closed.set()
             if child.poll() is None:
@@ -200,41 +265,11 @@ def _local(
     # Local capture stays in-process to avoid duplicating serialisation work.
     sampler = Sampler(key)
     build = version("gadren")
-    # Initialising the per-process inventory can outlast a sample interval.
-    # Stamp observations at capture, never when a slow commit finishes.
-    pending: queue.Queue[Delivery | Exception] = queue.Queue(maxsize=8)
-    closed = threading.Event()
-
-    def produce() -> None:
-        try:
-            for batch in capture(sampler, machine.interval_ms, closed):
-                if stop.is_set():
-                    break
-                pending.put_nowait((batch, sampler.boot, build, time.time()))
-        except Exception as exc:  # noqa: BLE001 - relay producer failures to the owning monitor
-            while not closed.is_set():
-                try:
-                    pending.put(exc, timeout=0.1)
-                    break
-                except queue.Full:
-                    continue
-
-    thread = threading.Thread(target=produce, name="gadren-capture")
-    thread.start()
-    try:
-        while not stop.is_set():
-            try:
-                item = pending.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            if isinstance(item, queue.Full):
-                raise TimeoutError("sampling overrun")
-            if isinstance(item, Exception):
-                raise item
-            yield item
-    finally:
-        closed.set()
-        thread.join()
+    with closing(
+        _buffered(sampler, machine.interval_ms, machine.buffer_samples, stop)
+    ) as batches:
+        for batch, received in batches:
+            yield batch, sampler.boot, build, received
 
 
 class Monitor:
@@ -308,7 +343,7 @@ class Monitor:
                             not key or any(not b.startswith(key_id(key)) for b in blobs)
                         ):
                             raise ValueError("unexpected metadata envelope")
-                        if batch == writer.last and writer.state.status == "recording":
+                        if batch == writer.last and writer.continuous:
                             continue
                         writer.append(batch, boot, received)
                         written += 1
