@@ -1,4 +1,4 @@
-"""Route tab actions through Gryth and invalidate only their owning page."""
+"""Route tab actions through Gryth; state atoms notify their subscribers."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
+from grip_core import create_atom_value_tap as atom
+from gryth_pyrolyze.binding import register
 from PySide6.QtWidgets import QWidget
 
 from .dialogs import confirm_exit
@@ -34,7 +36,6 @@ def page_widget(tab: Binding) -> QWidget | None:
 @dataclass(eq=False)
 class Page:
     tab: Binding
-    invalidate: Callable[[Callable[[int], int]], None]
 
     def attach(self, widget: QWidget) -> None:
         _pages[self.tab.token] = widget
@@ -53,8 +54,6 @@ class Page:
         try:
             desk.safe("action", key, action, *args)
         finally:
-            if not tab.retired:
-                self.invalidate(lambda n: n + 1)
             desk.changed()
 
     def invoke(self, item: Item, *args: object) -> None:
@@ -88,3 +87,10 @@ class Page:
     def sort(self, key: str) -> None:
         if not self.tab.retired:
             self.run("sort-" + key, _state(self.tab).choose, key)
+
+
+def prepare_page(tab: Binding) -> None:
+    """Install the controller once in the existing logical tab's home."""
+    key = tab.keys.key("gadren.page")
+    if tab.read(key) is None:
+        register(tab.stack, tab.home, atom(key, initial=Page(tab)))

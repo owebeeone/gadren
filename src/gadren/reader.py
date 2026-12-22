@@ -11,11 +11,13 @@ import msgspec
 from gyldan_core import PropertyKey, graph
 from gyldan_shared import Catalog
 
+from . import position_cache
 from .database import Lease
 from .directory import acquire, directory_state
 from .model import Snapshot
 from .recording_schema import (
     DATABASE,
+    SESSION_FIELDS,
     State,
     View,
     _entries,
@@ -29,6 +31,7 @@ from .recording_schema import (
 from .records import (
     HistoryRows,
     ProcessView,
+    _properties,
     read_namespaces,
 )
 
@@ -43,16 +46,21 @@ if TYPE_CHECKING:
     from .recording_schema import Bucket, Machine
 
 
+_CURSOR_FIELDS = ("recording", *(k for k in SESSION_FIELDS if k != "buckets"))
+
+
 class Reader(AbstractContextManager["Reader"]):
     """Resolve visibility on every request. Published samples never mutate."""
 
-    def __init__(self, root: Path, name: str, *, charts: bool = False) -> None:
+    def __init__(
+        self, root: Path, name: str, *, charts: bool = False, isolated: bool = False
+    ) -> None:
         self.charts = charts
         self.name = name
         self.catalog = Catalog(root)
         database = database_name(name)
         self.shared = database == DATABASE
-        self._lease = acquire(lambda: Lease(self.catalog, database))
+        self._lease = acquire(lambda: Lease(self.catalog, database, isolated=isolated))
         try:
             self.h = acquire(self._lease.session.get_handle)
             self.session, self.machine_id = self._identities()
@@ -83,7 +91,7 @@ class Reader(AbstractContextManager["Reader"]):
         raise ValueError("unknown recording")
 
     def child(self, identity: str) -> CoreHandle:
-        """Cache handle wrappers per reader. Native segment indexes are shared."""
+        """Cache handle wrappers for this reader's native session."""
         if identity not in self.children:
             if self.shared and (lookup := getattr(self.h, "child_by_id", None)):
                 self.children[identity] = lookup(identity)
@@ -123,8 +131,8 @@ class Reader(AbstractContextManager["Reader"]):
             return state
         bucket = state.buckets[-1]
         self._committed = self._tip.snapshot(committed=True)
-        fields = self._committed.record(bucket.cursor)["properties"]
-        if fields.pop("recording")["$ref"] != self.session:
+        fields = _properties(self._committed.get_instance(bucket.cursor), _CURSOR_FIELDS)
+        if fields.pop("recording") != self.session:
             raise ValueError("mismatched recording cursor")
         if bucket.last:
             # If the active entry was withdrawn, the last sealed bucket
@@ -145,17 +153,43 @@ class Reader(AbstractContextManager["Reader"]):
             for bucket in state.buckets:
                 stop()
                 child = self.child(bucket.handle)
-                key = PropertyKey(bucket.cursor, "version", None)
-                for cursor in child.snapshot(committed=True).iterator_for({key}):
+                version = min(bucket.last or state.version, state.version)
+                path = position_cache.location(self.session, bucket.handle, bucket.sample)
+                prefix = position_cache.load(path, bucket.first, version)
+                tail: list[tuple[float, int]] = []
+                points = []
+                token = ""
+                # The published samples already form a linked history. Native
+                # iterator_for eagerly materializes every matching transaction
+                # under the shared connection lock, starving the live reader
+                # and writer while an old bucket is indexed.
+                while version >= bucket.first:
                     stop()
-                    version = bucket.first + cursor.change - 1
-                    if version <= state.version:
-                        stamp = (
-                            cursor.get_instance(bucket.cursor)
-                            .get_property_or("received")
-                            .value
-                        )
-                        yield stamp, self.name, version
+                    fixed = child.at(version - bucket.first + 1)
+                    sample = fixed.get_instance(bucket.sample)
+                    # Only splice at a reachable immutable commit. The same
+                    # version number alone can also occur on a restored fork.
+                    boundary = prefix is not None and prefix.points[-1][1] == version
+                    if not tail or boundary:
+                        prop = sample.get_property_or("commit_id")
+                        identity = prop.value if prop else ""
+                        if not tail:
+                            token = identity
+                        if boundary and prefix and identity == prefix.token:
+                            points = prefix.points
+                            break
+                    stamp = sample.get_property_or("received").value
+                    tail.append((stamp, version))
+                    previous = sample.get_property_or("previous").value
+                    if previous >= version:
+                        raise ValueError("sample history does not move backwards")
+                    version = previous
+                stop()
+                points.extend(reversed(tail))
+                if tail and token:
+                    position_cache.save(path, position_cache.Prefix(token, points))
+                for stamp, change in points:
+                    yield stamp, self.name, change
         else:
             entries = _entries(head, state)
             for cursor in head.iterator_for(
@@ -410,15 +444,24 @@ class Reader(AbstractContextManager["Reader"]):
             if step < offset:
                 version = fixed.record(sample_id)["properties"]["previous"]
         latest = not offset and at is None
-        record = fixed.record(sample_id)
-        entry = record["properties"]
+        # The committed token is the authority even when the recorder is local.
+        # A missed publication (including another process) uses the full record.
+        local = None
+        if latest and self.shared and not system_only and _publications:
+            token = fixed.get_instance(sample_id).get_property_or("commit_id")
+            if token is not None:
+                local = _publications.get(token.value)
+        if local is None:
+            record = fixed.record(sample_id)
+            entry = record["properties"]
+        else:
+            entry = local.fields
         if latest and self.cached_handle != handle_id:
             self.cached_handle = handle_id
             self.processes = ProcessView()
             self.cached = None
         if m.age and now - entry["received"] >= m.age:
             return empty
-        local = _publications.get(entry["commit_id"]) if latest else None
         if (
             not latest
             and reuse is not None

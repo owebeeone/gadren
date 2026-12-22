@@ -15,14 +15,89 @@ from gadren.store import Machine, Reader, Recorder
 from gadren.timeline import Timeline
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterable, Iterator
     from pathlib import Path
 
     from gyldan_shared import CoreHandle
     from pytest import MonkeyPatch
 
-    from gadren._types import Check, Point, RecordChange
+    from gadren._types import Check, Point, RecordChange, SystemValues
     from gadren.process_chart import Usage
+
+
+def test_live_publication_reads_committed_identity_and_status(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    from gyldan_shared import CoreHandle
+
+    with Recorder(tmp_path, Machine(metrics_only=True)) as rec:
+        snap = Snapshot("e", 0, 1, 0, 1, 1, {3: Row(3, 4, "process")})
+        rec.append(difference(None, snap), "boot", 100)
+        bucket = rec.state.buckets[-1]
+        original = CoreHandle.record
+
+        def checked(handle: CoreHandle, key: str) -> object:
+            assert key not in (bucket.cursor, bucket.sample)
+            return original(handle, key)
+
+        with Reader(tmp_path, rec.name, charts=True) as reader:
+            with monkeypatch.context() as patch:
+                patch.setattr(CoreHandle, "record", checked)
+                assert reader.read().sample == snap
+                rec.mark("disconnected")
+                view = reader.read()
+                assert view.status == "disconnected" and view.sample == snap
+            # A separate viewer has no local publication to consult.
+            rec.publication = None
+            with Reader(tmp_path, rec.name, isolated=True) as other:
+                assert other.read().sample == snap
+
+
+def test_positions_verify_prefix_and_extend_after_restart(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    from gyldan_shared import CoreHandle
+
+    from gadren import position_cache
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    visits: list[int] = []
+    original = CoreHandle.at
+
+    def trace(handle: CoreHandle, change: int) -> CoreHandle:
+        if handle.get_id() == rec.state.buckets[-1].handle:
+            visits.append(change)
+        return original(handle, change)
+
+    with Recorder(tmp_path, Machine(metrics_only=True)) as rec:
+        old = None
+        for i in range(4):
+            snap = Snapshot("e", i, i + 1, 0, 1, 1, {})
+            rec.append(difference(old, snap), "boot", 100 + i)
+            old = snap
+
+        def scan() -> list[Point]:
+            visits.clear()
+            with Reader(tmp_path, rec.name, isolated=True) as reader:
+                return list(reader.sample_positions(lambda: None))
+
+        monkeypatch.setattr(CoreHandle, "at", trace)
+        points = scan()
+        assert len(points) == 4
+        rec.mark("disconnected")
+        rec.append(difference(None, Snapshot("f", 0, 5, 0, 1, 1, {})), "boot", 104)
+        expected = [*points, (104, rec.name, rec.state.version)]
+        assert scan() == expected
+        assert visits == [rec.state.version, points[-1][2]]
+        assert scan() == expected and visits == [rec.state.version]
+        (index,) = (tmp_path / ".gadren" / "positions").iterdir()
+        # Even an intact cache for the right version needs a matching token.
+        position_cache.save(index, position_cache.Prefix("other", [(1, 1), (2, 6)]))
+        assert scan() == expected and len(visits) == 5
+        index.write_bytes(b"truncated")
+        assert scan() == expected and len(visits) == 5
 
 
 def test_overlap_and_cancellation(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
@@ -147,6 +222,15 @@ def test_directory_and_targeted_lookup(
             monkeypatch.setattr(CoreHandle, "iterator", unexpected)
             with Reader(tmp_path, left.name) as reader:
                 assert reader.read().sample == sample
+
+                # Eager native history enumeration holds the shared connection
+                # until every old transaction has been materialized.
+                def eager_history(*args: object) -> None:
+                    raise AssertionError(
+                        "sample indexing must not enumerate native history"
+                    )
+
+                monkeypatch.setattr(CoreHandle, "iterator_for", eager_history)
                 assert list(reader.sample_positions(lambda: None))
                 assert touched == [left.state.buckets[-1].handle]
 
@@ -309,3 +393,108 @@ def test_reacquired_metrics(tmp_path: Path) -> None:
                 retained = read_usage(tmp_path, identity, points, stop, session=reader)
                 assert retained[points[-1]]
                 assert retained == read_usage(tmp_path, identity, points, stop)
+
+
+def test_system_history_readers_are_bounded_and_progress_is_serialized(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    from gadren import timeline as module
+
+    caller = threading.get_ident()
+    barrier = threading.Barrier(4)
+    lock = threading.Lock()
+    active = peak = 0
+    owners: set[int] = set()
+    callbacks: list[int] = []
+    points = [(float(i), "one-recording", i + 1) for i in range(1024)]
+    result: dict[Point, SystemValues] = {}
+
+    def read(
+        root: Path,
+        chunk: list[Point],
+        stop: threading.Event,
+        publish: Callable[[dict[Point, SystemValues]], None],
+        *,
+        cores: bool,
+        io: bool,
+    ) -> dict[Point, SystemValues]:
+        nonlocal active, peak
+        assert not cores and not io
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            owners.add(threading.get_ident())
+        try:
+            barrier.wait(timeout=5)
+            batch: dict[Point, SystemValues] = {
+                point: (1, 2, 3, False, None, None) for point in chunk
+            }
+            publish(batch)
+            stop.wait(0.3)
+            return {}
+        finally:
+            with lock:
+                active -= 1
+
+    def publish(batch: dict[Point, SystemValues]) -> None:
+        callbacks.append(threading.get_ident())
+        result.update(batch)
+
+    monkeypatch.setattr(module, "_system_chunk", read)
+    result.update(
+        module.system_values(
+            tmp_path,
+            points,
+            threading.Event(),
+            publish,
+            cores=False,
+            io=False,
+            workers=100,
+        )
+    )
+    assert peak == 4 and len(owners) == 4
+    assert set(result) == set(points)
+    assert callbacks and all(owner == caller for owner in callbacks)
+
+
+def test_superseded_system_history_cannot_publish_or_clear_new_fetch(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    from gadren import timeline as module
+
+    entered, resume = threading.Event(), threading.Event()
+    old = threading.Event()
+    point = (1.0, "recording", 1)
+    values: SystemValues = (1, 2, 3, False, (), {})
+    timeline = Timeline(tmp_path, lambda: None)
+    timeline.stop = old
+    timeline.fetching = True
+
+    def read(
+        root: Path,
+        missing: Iterable[Point],
+        stop: threading.Event,
+        publish: Callable[[dict[Point, SystemValues]], None],
+        **options: bool,
+    ) -> dict[Point, SystemValues]:
+        entered.set()
+        assert resume.wait(5)
+        publish({point: values})
+        return {point: values}
+
+    monkeypatch.setattr(module, "system_values", read)
+    worker = threading.Thread(target=timeline._fetch, args=([point], old, True, True))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        timeline.close()
+        timeline.stop = threading.Event()
+        timeline.fetching = True
+        resume.set()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert not timeline.system and timeline.fetching
+    finally:
+        resume.set()
+        worker.join(timeout=5)
+        timeline.close()

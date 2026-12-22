@@ -53,6 +53,7 @@ class Lease:
     Gyldan serializes native calls on a connection. Gadren coordinates Main
     edits separately and owns each recording's overlay writer exclusively.
     Readers must use committed snapshots, even when a writer is mid-edit.
+    Isolated readers own a separate connection whose mappings drain on close.
     """
 
     def __init__(
@@ -61,10 +62,11 @@ class Lease:
         name: str,
         *,
         writer: Callable[[], NativeDatabaseSession] | None = None,
+        isolated: bool = False,
     ) -> None:
         self._key = (Path(catalog.path).resolve(), name)
         with _lock:
-            entry = _current.get(self._key)
+            entry = None if isolated else _current.get(self._key)
             # Never upgrade an existing read-only session in place. Its users
             # can finish on the original session while new users join the writer.
             if entry is None or (writer is not None and entry.read_only):
@@ -73,7 +75,9 @@ class Lease:
                     if writer is not None
                     else catalog.open(name=name, read_only=True)
                 )
-                entry = _current[self._key] = _Entry(db, writer is None)
+                entry = _Entry(db, writer is None)
+                if not isolated:
+                    _current[self._key] = entry
             entry.users += 1
             self._entry = entry
             # An abandoned history reader must not pin the whole database.

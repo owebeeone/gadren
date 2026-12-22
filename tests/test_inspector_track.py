@@ -216,6 +216,73 @@ def test_track_boundaries(tmp_path: Path) -> None:
     assert shortened.nearest(1) == 0 and shortened.nearest(1, 1) is None
 
 
+def test_windows_process_history_skips_earlier_recordings(tmp_path: Path) -> None:
+    from threading import Event
+
+    import msgspec
+    import pytest
+
+    from gadren.model import Row, Snapshot, difference
+    from gadren.store import Machine, Recorder, View
+    from gadren.timeline import Timeline
+
+    if sys.platform != "win32":
+        pytest.skip("Local Windows FILETIME identities")
+    start = 1_797_000_000
+    boot = str(start - 3600)
+    birth = (start + 11_644_473_600) * 10_000_000
+    identity = boot, 9, birth
+    row = Row(9, birth, "worker")
+    machine = Machine(metrics_only=True)
+    sample = Snapshot("e", 0, 1, 1, 100, 10, {9: row}, start * 10**9)
+    earlier = msgspec.structs.replace(
+        sample,
+        rows={9: Row(9, birth - 100_000_000, "previous")},
+        wall=(start - 1) * 10**9,
+    )
+    sample = msgspec.structs.replace(sample, seq=1, clock=2)
+    with Recorder(tmp_path, machine) as rec:
+        rec.append(difference(None, earlier), boot, start - 1)
+        rec.append(difference(earlier, sample), boot, start)
+    view = View(
+        machine,
+        "stopped",
+        sample,
+        version=2,
+        received=start,
+        recording=rec.name,
+        boot=boot,
+    )
+    done = Event()
+    timeline = Timeline(tmp_path, done.set)
+    timeline.ready = True
+    # Opening the missing earlier recording would mark the track partial.
+    timeline.points = [
+        (start - 60, "missing", 1),
+        (start - 1, rec.name, 1),
+        (start, rec.name, 2),
+    ]
+    try:
+        assert timeline.process_points(view, 0, identity) == timeline.points[2:]
+        timeline.process_track(identity, view)
+        for _ in range(3):
+            assert done.wait(5)
+            done.clear()
+            track = timeline.process_track(identity, view)
+            if not track.pending:
+                break
+        assert not track.pending and not track.partial and track.runs == ((2, 2),)
+        remote = msgspec.structs.replace(view, machine=Machine(host="remote"))
+        assert timeline.process_points(remote, 0, identity) == timeline.points
+        assert timeline.process_points(view, 0, (boot, 9, 0)) == timeline.points
+        assert (
+            timeline.process_points(view, 0, (boot, 9, birth + 10**9))
+            == timeline.points
+        )
+    finally:
+        timeline.close()
+
+
 def test_index_ahead_of_delivery(tmp_path: Path) -> None:
     from threading import Event
 

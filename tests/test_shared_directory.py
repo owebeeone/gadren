@@ -375,6 +375,12 @@ def test_existing_read_only_session_drains_on_writer_start(tmp_path: Path) -> No
         with Recorder(tmp_path, Machine()) as writer:
             active = writer._lease.session
             assert original is not active and original.is_read_only()
+            with Reader(tmp_path, previous.name, isolated=True) as index:
+                indexing = index._lease.session
+                assert indexing is not active and indexing.is_read_only()
+                assert index.metadata()[1].status == "stopped"
+            assert indexing.is_closed()
+            assert not active.is_closed()
             with Reader(tmp_path, writer.name) as current:
                 assert current._lease.session is active
                 assert old.metadata()[1].status == "stopped"

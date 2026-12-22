@@ -105,11 +105,13 @@ def read_track(
     identity: Identity,
     stop: threading.Event,
     publish: Callable[[Track], None] | None = None,
+    *,
+    offset: int = 0,
 ) -> Track:
     """Read only this PID's lifetime fields once per visible bucket."""
     boot, pid, birth = identity
     groups: dict[str, list[tuple[int, Point]]] = {}
-    for index, point in enumerate(points):
+    for index, point in enumerate(points, offset):
         groups.setdefault(point[1], []).append((index, point))
     runs: list[Interval] = []
     exits: set[int] = set()
@@ -230,7 +232,7 @@ class Availability:
         for identity, entry in self.entries.items():
             entry.track = entry.track.add(index, view, identity)
 
-    def get(self, identity: Identity, points: list[Point]) -> Track:
+    def get(self, identity: Identity, points: list[Point], earliest: float) -> Track:
         if identity in self.entries:
             self.entries.move_to_end(identity)
             return self.entries[identity].track
@@ -242,11 +244,13 @@ class Availability:
             self.pool = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="gadren-lifetime"
             )
-        self.pool.submit(self._read, identity, tuple(points), entry)
+        # Track runs and exit ticks use absolute slider positions.
+        offset = bisect_left(points, (earliest,))
+        self.pool.submit(self._read, identity, tuple(points[offset:]), entry, offset)
         return entry.track
 
     def _read(
-        self, identity: Identity, points: tuple[Point, ...], entry: _Entry
+        self, identity: Identity, points: tuple[Point, ...], entry: _Entry, offset: int
     ) -> None:
         def publish(past: Track) -> None:
             with self.lock:
@@ -259,7 +263,9 @@ class Availability:
             self.refresh()
 
         try:
-            past = read_track(self.root, points, identity, entry.stop, publish)
+            past = read_track(
+                self.root, points, identity, entry.stop, publish, offset=offset
+            )
         except Exception:  # noqa: BLE001 - keep verified live observations usable
             past = Track(partial=True)
         publish(past)

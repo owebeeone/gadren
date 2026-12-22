@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from grip_pyrolyze import use_grip
-from pyrolyze.api import pyrolyze, use_effect, use_memo, use_state
+from pyrolyze.api import pyrolyze, use_effect, use_memo
 from pyrolyze.motion import Motion
 from pyrolyze_qt6.generated_library import PySide6UiLibrary as Q
 from PySide6.QtCore import QMargins, Qt
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QSizePolicy
 
 from .appearance import label_style, mix
 from .availability import Track
+from .panel_state import _state
 from .qt_track import ObservationTrack
 
 if TYPE_CHECKING:
@@ -75,13 +76,15 @@ def HistoryRow(
 ) -> None:
     # A live tick must not move the scale or change the reference sample
     # under the pointer halfway through a drag.
-    drag, set_drag = use_state(cast("tuple[Item, int] | None", None))
+    dragging = use_grip(owner.tab.keys.key("gadren.state.drag"))
+    drag = cast("tuple[Item, int] | None", dragging)
     active = drag[0] if drag else slider
     values = cast(tuple[int, int] | tuple[int, int, Track], active.value)
     count, back = values[:2]
     track = values[2] if len(values) == 3 else None
     position = drag[1] if drag else -back
     theme = appearance.palette
+    # QObject paint/attach identity, independent of the GRIP-owned drag state.
     painter = use_memo(lambda: ObservationTrack(), deps=())
     use_effect(
         lambda: painter.present(track, theme, position),
@@ -113,9 +116,13 @@ def HistoryRow(
             value=position,
             enabled=active.enabled,
             styleSheet=_slider_style(theme, z),
-            on_sliderPressed=lambda: set_drag((slider, -back)),
-            on_sliderMoved=lambda value: set_drag((active, value)),
-            on_sliderReleased=lambda: set_drag(None),
+            on_sliderPressed=lambda: setattr(
+                _state(owner.tab), "drag", (slider, -back)
+            ),
+            on_sliderMoved=lambda value: setattr(
+                _state(owner.tab), "drag", (active, value)
+            ),
+            on_sliderReleased=lambda: setattr(_state(owner.tab), "drag", None),
             on_valueChanged=lambda value: owner.invoke(active, -value),
         )
         StepButton(owner, later, "One sample later", diameter, step_style)

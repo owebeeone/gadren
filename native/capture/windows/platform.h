@@ -147,7 +147,11 @@ template <class Traits> class Platform {
                                 CloseHandle);
         FILETIME created{}, stopped{}, kernel{}, user{};
         if (!process || !GetProcessTimes(process.get(), &created, &stopped, &kernel, &user)) {
-            frame.add(pid, Traits::unknown, Traits::unknown_name);
+            // The snapshot pairs PID and creation time even for restricted processes.
+            // Keep unavailable times sample-scoped and never mix in handle data.
+            const Birth birth =
+                info.created.QuadPart > 0 ? Birth{info.created.QuadPart} : Traits::unknown;
+            frame.add(pid, birth, Traits::unknown_name);
             return;
         }
         ULARGE_INTEGER filetime{};

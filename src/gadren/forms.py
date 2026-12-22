@@ -55,6 +55,7 @@ class TableBinding:
 
 @pyrolyze
 def Table(owner: Page, rows: ProcessRows, a: Appearance) -> None:
+    # Preserve the physical table/scroll host; rows are supplied reactively.
     binding = use_memo(lambda: TableBinding(owner), deps=(owner,))
     use_effect(lambda: binding.update(rows, a), deps=(binding, rows, a))
     Q.CQWidget(
@@ -126,7 +127,7 @@ def FormControl(owner: Page, item: Item, a: Appearance) -> None:
             on_activated=lambda index: owner.invoke(item, index),
         )
     elif item.kind == "time-range":
-        TimeRangeSelector(owner, item.value, selector_style(a))
+        TimeRangeSelector(owner, selector_style(a))
     elif item.kind == "chart":
         GraphCanvas(owner, item.value, a, item.label, item)
     else:

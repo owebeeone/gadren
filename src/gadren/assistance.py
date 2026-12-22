@@ -7,12 +7,14 @@ import json
 import os
 import re
 import threading
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
+from grip_core import AtomValueTap
 from grip_core import create_atom_value_tap as atom
 from gryth import Plugin, Tool
 from pyrolyze.desktop import PanelItem as Item
@@ -205,15 +207,62 @@ class Connection:
             runtime.close()
 
 
+@dataclass(frozen=True)
+class AssistanceState:
+    config: str = ""
+    cpu: bool = False
+    status: str = "Disconnected"
+    connection: Connection | None = None
+    pending: Offer | None = None
+
+
 class Panel:
-    def __init__(self, source: Live, seed: Seed, refresh: Callable[[], None]) -> None:
+    @property
+    def config(self) -> str:
+        return cast("AssistanceState", self.state.get()).config
+
+    @config.setter
+    def config(self, value: str) -> None:
+        self.state.update(lambda prior: replace(prior, config=value))
+
+    @property
+    def cpu(self) -> bool:
+        return cast("AssistanceState", self.state.get()).cpu
+
+    @cpu.setter
+    def cpu(self, value: bool) -> None:
+        self.state.update(lambda prior: replace(prior, cpu=value))
+
+    @property
+    def status(self) -> str:
+        return cast("AssistanceState", self.state.get()).status
+
+    @status.setter
+    def status(self, value: str) -> None:
+        self.state.update(lambda prior: replace(prior, status=value))
+
+    @property
+    def connection(self) -> Connection | None:
+        return cast("AssistanceState", self.state.get()).connection
+
+    @connection.setter
+    def connection(self, value: Connection | None) -> None:
+        self.state.update(lambda prior: replace(prior, connection=value))
+
+    @property
+    def pending(self) -> Offer | None:
+        return cast("AssistanceState", self.state.get()).pending
+
+    @pending.setter
+    def pending(self, value: Offer | None) -> None:
+        self.state.update(lambda prior: replace(prior, pending=value))
+
+    def __init__(self, source: Live, seed: Seed) -> None:
         self.source = source
+        self.state: AtomValueTap = atom(seed.keys.key(FRAME), initial=AssistanceState())
         self.config = os.environ.get("GADREN_ASSISTANCE_CONFIG", "")
         self.cpu = False
         self.status = "Disconnected"
-        self.connection: Connection | None = None
-        self.pending: Offer | None = None
-        self.refresh = refresh
         self.post = seed.ui_guard(self._update)
 
     def _update(
@@ -223,7 +272,6 @@ class Panel:
             if ended:
                 self.connection = None
             self.status, self.pending = status, pending
-            self.refresh()
 
     def connect(self) -> None:
         if self.connection:
@@ -344,16 +392,8 @@ def plugin(keys: Keys, *, source: Live | None = None) -> Plugin:
     from .views import Assistance
 
     def taps(seed: Seed) -> tuple[Tap, ...]:
-        frame = atom(seed.keys.key(FRAME), initial=0)
-        revision = 0
-
-        def refresh() -> None:
-            nonlocal revision
-            revision += 1
-            frame.set(revision)
-
         if source is None:
-            return frame, atom(seed.keys.key(TOOL), initial=None)
+            return atom(seed.keys.key(FRAME)), atom(seed.keys.key(TOOL))
 
         # Live clears its latest sample when the last subscriber leaves.
         # Keep this tab independent of Process List, even between connections.
@@ -362,9 +402,9 @@ def plugin(keys: Keys, *, source: Live | None = None) -> Plugin:
 
         source.subscribe(keep_live)
         seed.cleanup(source.unsubscribe, keep_live)
-        panel = Panel(source, seed, refresh)
+        panel = Panel(source, seed)
         seed.cleanup(panel.stop)
-        return frame, atom(seed.keys.key(TOOL), initial=panel)
+        return panel.state, atom(seed.keys.key(TOOL), initial=panel)
 
     return Plugin(
         keys.plugin(TOOL),

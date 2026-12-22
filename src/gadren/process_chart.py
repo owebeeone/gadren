@@ -248,7 +248,7 @@ class ProcessTrend:
         source = self.worker.source
         end = position(view)
         timeline = source.timeline
-        points = timeline.process_points(view, seconds) if row.birth else [end]
+        points = timeline.process_points(view, seconds, identity) if row.birth else [end]
         if not view.boot:
             points = [p for p in points if p[1] == view.recording]
         retained = set(points)

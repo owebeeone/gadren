@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from grip_pyrolyze import use_grip
 from pyrolyze.api import keyed, pyrolyze
 from pyrolyze.motion import Motion
 from pyrolyze_qt6.generated_library import PySide6UiLibrary as Q
@@ -69,7 +70,8 @@ def MetricSelector(
 
 
 @pyrolyze
-def TimeRangeSelector(owner: Page, seconds: int, style: str) -> None:
+def TimeRangeSelector(owner: Page, style: str) -> None:
+    seconds = use_grip(owner.tab.keys.key("gadren.state.window"))
     Q.CQComboBox(
         items=tuple(WINDOWS.values()),
         currentIndex=tuple(WINDOWS).index(seconds),
@@ -92,7 +94,8 @@ def selector_style(a: Appearance) -> str:
 
 
 @pyrolyze
-def GraphToolbar(owner: Page, graph: Graph, a: Appearance, seconds: int) -> None:
+def GraphToolbar(owner: Page, graph: Graph, a: Appearance) -> None:
+    selected = use_grip(owner.tab.keys.key("gadren.state.metrics"))
     t = a.palette
     font = max(9, round(1.3 * a.zoom * a.font_scale))
     style = selector_style(a)
@@ -114,8 +117,8 @@ def GraphToolbar(owner: Page, graph: Graph, a: Appearance, seconds: int) -> None
                 styleSheet=f"color:{t.number};font-size:{font}px;",
             )
         if graph.options:
-            MetricSelector(owner, graph.options, _state(owner.tab).metrics, a, style)
-        TimeRangeSelector(owner, seconds, style)
+            MetricSelector(owner, graph.options, selected, a, style)
+        TimeRangeSelector(owner, style)
 
 
 @pyrolyze
@@ -131,8 +134,8 @@ def GraphStatus(status: str, a: Appearance) -> None:
 
 
 @pyrolyze
-def GraphPanel(owner: Page, graph: Graph, a: Appearance, seconds: int) -> None:
-    GraphToolbar(owner, graph, a, seconds)
+def GraphPanel(owner: Page, graph: Graph, a: Appearance) -> None:
+    GraphToolbar(owner, graph, a)
     GraphStatus(graph.status, a)
     with Q.CQScrollArea(  # type: ignore[attr-defined]
         widgetResizable=True,

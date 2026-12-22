@@ -16,7 +16,7 @@ from .panel_state import CORES, CPU, GRAPH, LIST, MEMORY, host_label, when
 from .store import Reader
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
     from concurrent.futures import Future
 
     from gryth_pyrolyze.binding import Binding, Seed
@@ -40,9 +40,8 @@ class LauncherPanel(MachineDirectory):
         self,
         sources: Sources,
         seed: Seed | None = None,
-        redraw: Callable[[], None] | None = None,
     ) -> None:
-        super().__init__(sources, seed, redraw)
+        super().__init__(sources, seed)
         self.host = next(
             (r.machine.host for r in self.recordings if r.name == sources.default.name),
             None,
@@ -94,8 +93,6 @@ class LauncherPanel(MachineDirectory):
                 self.notice = "No recording available for this machine."
             else:
                 self.open_tool(tab, selected, tool)
-            if self.redraw:
-                self.redraw()
 
         self.notice = "Checking recording…"
         assert self.seed

@@ -40,14 +40,14 @@ def test_saved_machines(tmp_path: Path) -> None:
     assert len(panel.recordings) == 1
     panel.edit(machine=panel.recordings[0][1])
     assert panel.editor is not None
-    panel.editor.host = "-bad"
+    panel.edit_field("host", "-bad")
     panel.apply(panel.persist)
     assert panel.notice and not saved(tmp_path)
-    panel.editor.host = "test@fixture.invalid"
-    panel.editor.environment = "not-an-environment"
+    panel.edit_field("host", "test@fixture.invalid")
+    panel.edit_field("environment", "not-an-environment")
     panel.apply(panel.persist)
     assert panel.notice and not saved(tmp_path)
-    panel.editor.environment = "a" * 32
+    panel.edit_field("environment", "a" * 32)
     panel.apply(panel.persist)
     assert not panel.notice
     [(key, original)] = saved(tmp_path).items()
@@ -56,8 +56,8 @@ def test_saved_machines(tmp_path: Path) -> None:
     assert original.environment == "a" * 32
     panel.edit(key, original)
     assert panel.editor is not None
-    panel.editor.buffer_samples = "3"
-    panel.editor.interval = "500"
+    panel.edit_field("buffer_samples", "3")
+    panel.edit_field("interval", "500")
     panel.apply(panel.persist)
     updated = saved(tmp_path)[key]
     assert updated.buffer_samples == 3

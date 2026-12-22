@@ -14,6 +14,7 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
 from grip_core import create_atom_value_tap as atom
+from grip_core import create_function_tap
 from gryth import LinkField, Plugin, Tool, ToolLink
 from gryth_pyrolyze import Desktop, Navigation
 from gryth_pyrolyze.components import settings_plugin
@@ -64,16 +65,19 @@ def _taps(
         source = source.resolve(name)
     elif name and name != source.name:
         raise ValueError("Unknown recording.")
-    state = State(source, latest=source.latest, window=seed.params.get("seconds", 60))
+    state = State(
+        source,
+        latest=source.latest,
+        window=seed.params.get("seconds", 60),
+        keys=seed.keys,
+    )
     if initial_metric is not None:
         state.metrics = (initial_metric,)
-    frame = atom(seed.keys.key("gadren.frame"), initial=0)
     pending: list[LiveUpdate] = []
     lock = threading.Lock()
 
     def refresh() -> None:
-        state.revision += 1
-        frame.set(state.revision)
+        state.observe_history()
 
     def complete(future: Future[SearchResult]) -> None:
         if state.worker and future is state.worker.pending:
@@ -92,6 +96,13 @@ def _taps(
         )
         state.trend = ProcessTrend(state.worker, seed.ui_guard, refresh)
         seed.cleanup(state.trend.cancel)
+    if seed.params.get("version"):
+        state.seek(
+            seed.params["version"],
+            seed.params.get("history_recording"),
+            received=seed.params.get("received"),
+            commit=seed.params.get("commit", ""),
+        )
 
     def update() -> None:
         with lock:
@@ -157,7 +168,21 @@ def _taps(
 
     source.subscribe(deliver, initial=state.latest)
     seed.cleanup(source.unsubscribe, deliver)
-    return (frame, atom(seed.keys.key("gadren.panel"), initial=state))
+    # Drag position is local to the history control; it must not rebuild charts.
+    inputs = tuple(
+        tap.provides[0] for name, tap in state.atoms.items() if name != "drag"
+    )
+    frame = seed.keys.key("gadren.frame")
+    derived = create_function_tap(
+        provides=(frame,),
+        home_param_grips=inputs,
+        compute=lambda args: {frame: tuple(args.get_home_param(key) for key in inputs)},
+    )
+    return (
+        *state.atoms.values(),
+        derived,
+        atom(seed.keys.key("gadren.panel"), initial=state),
+    )
 
 
 def _default() -> Live:
@@ -275,8 +300,10 @@ def memory_usage(keys: Keys, *, source: Live | Sources | None = None) -> Plugin:
 
 def configuration(keys: Keys, *, source: Live) -> Plugin:
     def taps(seed: Seed) -> tuple[Tap, ...]:
-        panel = ConfigurationPanel(source.root.resolve(), database_name(source.name))
-        return (atom(seed.keys.key(CONFIGURATION), initial=panel),)
+        panel = ConfigurationPanel(
+            source.root.resolve(), database_name(source.name), seed.keys
+        )
+        return (panel.notice_tap, atom(seed.keys.key(CONFIGURATION), initial=panel))
 
     tool = Tool("Configuration", views={"qt6": Configuration}, tab_taps=taps)
     return Plugin(keys.plugin(CONFIGURATION), tools={CONFIGURATION: tool})
@@ -288,16 +315,8 @@ def _directory_taps(
     factory: type[LauncherPanel | MachinePanel],
     seed: Seed,
 ) -> tuple[Tap, ...]:
-    frame = atom(seed.keys.key("gadren.directory"), initial=0)
-    revision = 0
-
-    def redraw() -> None:
-        nonlocal revision
-        revision += 1
-        frame.set(revision)
-
-    panel = factory(sources, seed, redraw)
-    return (frame, atom(seed.keys.key(key), initial=panel))
+    panel = factory(sources, seed)
+    return (panel.state, atom(seed.keys.key(key), initial=panel))
 
 
 def launcher(keys: Keys, *, sources: Sources) -> Plugin:
@@ -400,7 +419,7 @@ def mounted(
     desk = TaskDesktop(
         backend="qt6",
         layout="main",
-        navigation=Navigation("Gadren", menu_only=True),
+        navigation=Navigation("Gadren", menu_only=True, overlay=True),
         lazy_panes={
             "compare": lambda layout: PaneGroup((layout, "compare"), weights=(1, 1))
         },

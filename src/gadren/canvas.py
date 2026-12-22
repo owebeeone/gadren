@@ -110,6 +110,7 @@ def GraphCanvas(
     label: str,
     preview: Item | None = None,
 ) -> None:
+    # Native mount identity only: series/appearance are reactive inputs below.
     canvas = use_memo(lambda: _Canvas(owner, preview), deps=(owner,))
     use_effect(
         lambda: canvas.update(series, appearance, label, preview),

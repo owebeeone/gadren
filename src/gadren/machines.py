@@ -5,10 +5,14 @@ from __future__ import annotations
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, replace
+from dataclasses import field as dc_field
+from typing import TYPE_CHECKING, cast
 
 import msgspec
+from grip_core import AtomValueTap, GripRegistry
+from grip_core import create_atom_value_tap as atom
+from gryth import Keys as GripKeys
 from gyldan_core import PropertyType
 from pyrolyze.desktop import PanelItem as Item
 
@@ -29,6 +33,7 @@ from .store import Catalog, Machine, View, sessions
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
+    from typing import Any
 
     from gryth_pyrolyze.binding import Binding, Seed
 
@@ -154,7 +159,7 @@ class Sources:
         self.owned.clear()
 
 
-@dataclass
+@dataclass(frozen=True)
 class Editor:
     key: str
     original: Machine
@@ -197,14 +202,75 @@ class Editor:
         )
 
 
+@dataclass(frozen=True)
+class DirectoryState:
+    notice: str = ""
+    profiles: dict[str, Machine] = dc_field(default_factory=dict)
+    recordings: list[Recording] = dc_field(default_factory=list)
+    refreshed: float = 0
+    host: str | None = None
+    editor: Editor | None = None
+
+
 class MachineDirectory:
+    @property
+    def notice(self) -> str:
+        return cast("DirectoryState", self.state.get()).notice
+
+    @notice.setter
+    def notice(self, value: str) -> None:
+        self.state.update(lambda prior: replace(prior, notice=value))
+
+    @property
+    def profiles(self) -> dict[str, Machine]:
+        return cast("DirectoryState", self.state.get()).profiles
+
+    @profiles.setter
+    def profiles(self, value: dict[str, Machine]) -> None:
+        self.state.update(lambda prior: replace(prior, profiles=value))
+
+    @property
+    def recordings(self) -> list[Recording]:
+        return cast("DirectoryState", self.state.get()).recordings
+
+    @recordings.setter
+    def recordings(self, value: list[Recording]) -> None:
+        self.state.update(lambda prior: replace(prior, recordings=value))
+
+    @property
+    def refreshed(self) -> float:
+        return cast("DirectoryState", self.state.get()).refreshed
+
+    @refreshed.setter
+    def refreshed(self, value: float) -> None:
+        self.state.update(lambda prior: replace(prior, refreshed=value))
+
+    @property
+    def host(self) -> str | None:
+        return cast("DirectoryState", self.state.get()).host
+
+    @host.setter
+    def host(self, value: str | None) -> None:
+        self.state.update(lambda prior: replace(prior, host=value))
+
+    @property
+    def editor(self) -> Editor | None:
+        return cast("DirectoryState", self.state.get()).editor
+
+    @editor.setter
+    def editor(self, value: Editor | None) -> None:
+        self.state.update(lambda prior: replace(prior, editor=value))
+
     def __init__(
         self,
         sources: Sources,
         seed: Seed | None = None,
-        redraw: Callable[[], None] | None = None,
     ) -> None:
-        self.sources, self.seed, self.redraw = sources, seed, redraw
+        self.sources, self.seed = sources, seed
+        keys = seed.keys if seed else GripKeys(GripRegistry())
+        self.state: AtomValueTap = atom(
+            keys.key("gadren.directory"), initial=DirectoryState()
+        )
         self.notice = ""
         self.profiles: dict[str, Machine] = {}
         self.recordings: list[Recording] = []
@@ -226,8 +292,6 @@ class MachineDirectory:
 
     def changed(self) -> None:
         self.sync()
-        if self.redraw:
-            self.redraw()
 
     def sync(self) -> None:
         data = self.sources.index.current
@@ -304,10 +368,8 @@ class MachinePanel(MachineDirectory):
         self,
         sources: Sources,
         seed: Seed | None = None,
-        redraw: Callable[[], None] | None = None,
     ) -> None:
-        self.editor: Editor | None = None
-        super().__init__(sources, seed, redraw)
+        super().__init__(sources, seed)
 
     def edit(self, key: str = "", machine: Machine | None = None) -> None:
         self.notice = ""
@@ -323,6 +385,11 @@ class MachinePanel(MachineDirectory):
             str(machine.buffer_samples),
             machine.metrics_only,
         )
+
+    def edit_field(self, key: str, value: str | bool) -> None:
+        if self.editor is not None:
+            updates: dict[str, Any] = {key: value}
+            self.editor = replace(self.editor, **updates)
 
     def persist(self, remove: bool = False) -> None:
         e = self.editor
@@ -353,7 +420,7 @@ class MachinePanel(MachineDirectory):
                     key,
                     "input",
                     label,
-                    lambda text, k=key: setattr(e, k, text),
+                    lambda text, k=key: self.edit_field(k, text),
                     getattr(e, key),
                 )
             yield Item(
@@ -362,7 +429,7 @@ class MachinePanel(MachineDirectory):
                 "Metrics only · On"
                 if e.metrics
                 else "Metrics only · Off (encrypted details)",
-                lambda: setattr(e, "metrics", not e.metrics),
+                lambda: self.edit_field("metrics", not e.metrics),
                 e.metrics,
             )
             yield Item(

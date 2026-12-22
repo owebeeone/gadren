@@ -1,26 +1,25 @@
 # fmt: off
 #@pyrolyze
 # fmt: on
-"""Gryth tool entry points. Only changes to a tab's frame or actions rebuild its data."""
+"""Gryth tool entry points subscribed to their existing tab context."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
 from grip_pyrolyze import use_grip
-from pyrolyze.api import pyrolyze, use_memo, use_state
+from pyrolyze.api import pyrolyze
 from pyrolyze.api import use_grip as use_store
 from pyrolyze.motion import Motion
 from pyrolyze_qt6.generated_library import PySide6UiLibrary as Q
 from PySide6.QtCore import QMargins, Qt
 
-from .actions import Page
+from .actions import Page, prepare_page
 from .configuration import CONFIGURATION, configuration_form
 from .forms import FormRows, Table
 from .graph_data import graph_data
 from .graph_panel import GraphPanel
 from .launcher import launcher_form
 from .machines import machines_form
-from .panel_state import _state
 from .process_inspector import inspector_form
 from .process_list import process_form
 from .qt_table import scrollbar_style
@@ -44,7 +43,7 @@ def visible(layout: Arrangement, tab_id: int) -> bool:
 
 
 def content(
-    tab: Binding, form: Callable[[Binding], list[Item]] | None
+    tab: Binding, form: Callable[[Binding], list[Item]] | None, inputs: object
 ) -> tuple[list[Item], Graph | None]:
     return (form(tab), None) if form else graph_data(tab)
 
@@ -61,9 +60,10 @@ def TaskPanel(
         frame = use_grip(tab.keys.key(signal))
     current = use_grip(tab.keys.APPEARANCE)
     a = cast("Appearance", current)
-    action, invalidate = use_state(0)
-    owner = use_memo(lambda: Page(tab, invalidate), deps=(tab, invalidate))
-    items, graph = use_memo(lambda: content(tab, form), deps=(tab, form, frame, action))
+    prepare_page(tab)
+    page = use_grip(tab.keys.key("gadren.page"))
+    owner = cast("Page", page)
+    items, graph = content(tab, form, frame)
     header = {item.id: item for item in items if item.row in ("time", "timeline")}
     body = [item for item in items if item.id not in header]
     results = next((item.value for item in body if item.id == "results"), None)
@@ -84,7 +84,7 @@ def TaskPanel(
             ):  # type: ignore[attr-defined]
                 if graph:
                     FormRows(owner, body, a)
-                    GraphPanel(owner, graph, a, _state(tab).window)
+                    GraphPanel(owner, graph, a)
                 elif results:
                     FormRows(owner, body, a)
                     Table(owner, results, a)
@@ -121,7 +121,7 @@ def ProcessInspector(tab: Binding) -> None:
 
 @pyrolyze
 def Configuration(tab: Binding) -> None:
-    TaskPanel(tab, configuration_form, CONFIGURATION)
+    TaskPanel(tab, configuration_form, CONFIGURATION + ".notice")
 
 
 @pyrolyze

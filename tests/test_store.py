@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
     from pytest import LogCaptureFixture, MonkeyPatch
 
+    from gadren._types import Fields
     from gadren.recording_schema import Publication
     from gadren.recording_schema import State as RecordingState
 
@@ -217,21 +218,38 @@ def test_machine_history_overlaps_and_retention(tmp_path: Path) -> None:
         assert s.blocked and not s.history
 
 
-def test_graph_windows_use_time_across_recordings(tmp_path: Path) -> None:
+def test_graph_windows_use_time_across_recordings(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
     import threading
     import time
 
+    from gyldan_shared import CoreHandle
+
+    from gadren.model import SystemIO
     from gadren.timeline import Timeline
 
     now = int(time.time())
+    sample_ids: set[str] = set()
 
     def write(offsets: Iterable[float]) -> str:
         with Recorder(tmp_path, Machine(bucket=300)) as writer:
             previous = None
             for seq, offset in enumerate(offsets):
-                current = Snapshot("epoch", seq, seq + 1, seq + 2, 1000, 400 + seq, {})
+                current = Snapshot(
+                    "epoch",
+                    seq,
+                    seq + 1,
+                    seq + 2,
+                    1000,
+                    400 + seq,
+                    {},
+                    cpu_per_core=(float(seq), float(seq + 10)),
+                    system_io=SystemIO(disk_read_bytes=seq * 100),
+                )
                 writer.append(difference(previous, current), "boot", now + offset)
                 previous = current
+            sample_ids.update(bucket.sample for bucket in writer.state.buckets)
             return writer.name
 
     write([-4000, -3600, -601])
@@ -239,6 +257,15 @@ def test_graph_windows_use_time_across_recordings(tmp_path: Path) -> None:
     with Reader(tmp_path, recording, charts=True) as reader:
         latest = reader.read()
         previous = reader.read(offset=1)
+    original_record = CoreHandle.record
+
+    def selected_fields(handle: CoreHandle, identity: str) -> Fields:
+        assert identity not in sample_ids, (
+            "graphs must not enumerate every Sample property"
+        )
+        return original_record(handle, identity)
+
+    monkeypatch.setattr(CoreHandle, "record", selected_fields)
     done = threading.Event()
     timeline = Timeline(tmp_path, done.set)
     try:
@@ -260,6 +287,30 @@ def test_graph_windows_use_time_across_recordings(tmp_path: Path) -> None:
         rows, status, progress = timeline.window(previous, 60)
         assert not status
         assert [point[0] - now for point, _ in rows] == [-61, -60, -3]
+        # Upgrade the same cached aggregate points independently for cores and
+        # I/O. A later projection must retain details loaded by the first one.
+        for options in ({"cores": True}, {"io": True}):
+            deadline = time.monotonic() + 5
+            while True:
+                rows, status, progress = timeline.window(latest, 0, **options)
+                if not progress:
+                    break
+                assert done.wait(max(0, deadline - time.monotonic()))
+                done.clear()
+            assert not status
+        for _, values in rows:
+            seq = values[0] - 2
+            assert values[4] == (seq, seq + 10)
+            assert values[5] == {
+                "disk_read_bytes": seq * 100,
+                "disk_written_bytes": None,
+                "network_bytes_received": None,
+                "network_bytes_sent": None,
+                "network_packets_received": None,
+                "network_packets_sent": None,
+                "clock": seq + 1,
+                "epoch": "epoch",
+            }
     finally:
         timeline.close()
 

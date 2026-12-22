@@ -7,7 +7,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
+
+if TYPE_CHECKING:
+    from gryth_pyrolyze.binding import Binding
 
 
 def test_provider(tmp_path: Path) -> None:
@@ -26,6 +30,8 @@ def exercise(root: Path) -> None:
     from gadren.configuration import CONFIGURATION
     from gadren.desktop import LIST, ToolLink, mounted
     from gadren.feed import Monitor
+    from gadren.launcher import LAUNCHER
+    from gadren.machines import MACHINES
     from gadren.panels import ProcessRows, _state, inspector_form, process_form
     from gadren.store import Machine, View
 
@@ -48,6 +54,19 @@ def exercise(root: Path) -> None:
             from gadren.qt_table import ProcessTable
 
             desk.host.module.run(native, desk.host, 0.8)
+            title = next(v for v in desk.host.views.values() if v.kind == "bar")
+            title.controls["menu"].click()
+            desk.host.module.run(native, desk.host, 0.4)
+            assert desk.host.overlay_width() == desk.sidebar_width
+            rail = next(v for v in desk.host.views.values() if v.kind == "rail")
+            assert {
+                CONFIGURATION,
+                LAUNCHER,
+                MACHINES,
+                "settings",
+                "split",
+                "windows",
+            } <= rail.items.keys()
             # On a Pi the first inventory can overlap Qt startup and a
             # reconnect. Wait for a delta, not a fixed number of seconds.
             deadline = time.monotonic() + 10
@@ -92,8 +111,23 @@ def exercise(root: Path) -> None:
             _state(first).choose("rss")
             _state(first).search("an impossible filter")
             assert _state(third).query == "" and _state(third).sort == "cpu"
-            desk.delivery.drain()
-            assert any(item.id == "process" for item in inspector_form(second))
+
+            def wait_for_history(tab: Binding) -> None:
+                deadline = time.monotonic() + 5
+                while True:
+                    desk.delivery.drain()
+                    if not _state(tab).loading:
+                        return
+                    assert time.monotonic() < deadline, "History did not complete"
+                    time.sleep(0.01)
+
+            wait_for_history(second)
+            assert any(item.id == "process" for item in inspector_form(second)), (
+                second.params,
+                [item.id for item in inspector_form(second)],
+                _state(second).loading,
+                _state(second).notice,
+            )
             assert any(item.id == "unavailable" for item in inspector_form(second))
             data = next(
                 item.value for item in process_form(third) if item.id == "results"
@@ -104,7 +138,7 @@ def exercise(root: Path) -> None:
             fourth = list(desk.sessions.values())[-1]
             assert len(desk.sessions) == 4
             assert fourth.params["pid"] != second.params["pid"]
-            desk.delivery.drain()
+            wait_for_history(fourth)
             assert any(item.id == "process" for item in inspector_form(fourth))
             for tab in (second, third, fourth, first):
                 desk.workbench.detach(tab.id)
@@ -114,8 +148,9 @@ def exercise(root: Path) -> None:
                 assert not desk.workbench.presentation.floating
             config = next(entry for entry in menu if entry.id == CONFIGURATION)
             assert config.label == "Configuration"
-            config.action()
+            rail.invoke(CONFIGURATION)
             desk.host.module.run(native, desk.host, 0.3)
+            assert desk.host.overlay_width() == 0
             config_page = Page(
                 next(t for t in desk.sessions.values() if t.tool_id == CONFIGURATION)
             )
@@ -146,7 +181,11 @@ def exercise(root: Path) -> None:
                 )
                 desk.host.module.run(native, desk.host, 0.2)
                 assert not config_page.has("admin-notice")
-            settings[0].action()
+            title.controls["menu"].click()
+            desk.host.module.run(native, desk.host, 0.4)
+            rail.invoke("settings")
+            desk.host.module.run(native, desk.host, 0.3)
+            assert desk.host.overlay_width() == 0
             assert [tab.tool_id for tab in desk.sessions.values()].count(
                 "gryth.settings"
             ) == 1

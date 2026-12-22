@@ -4,7 +4,32 @@ import os
 import sys
 import time
 
+import psutil
+import pytest
+
 from gadren.collector import Sampler
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows snapshot creation times")
+def test_restricted_process_keeps_snapshot_identity() -> None:
+    sampler = Sampler()
+    first = sampler.sample()
+    second = sampler.sample()
+    for pid, row in first.rows.items():
+        if row.name != "Restricted" or pid not in second.rows:
+            continue
+        try:
+            created = psutil.Process(pid).create_time()
+        except psutil.Error:
+            continue
+        if created <= 0 or created >= first.wall / 1e9:
+            continue
+        # psutil exposes Unix seconds, while the collector preserves FILETIME ticks.
+        assert abs(row.birth / 1e7 - 11644473600 - created) < 0.00001
+        assert second.rows[pid].birth == row.birth
+        assert row.username is None and row.rss is None
+        return
+    pytest.skip("No persistent restricted process with a visible creation time")
 
 
 def test_live_inventory_without_details() -> None:

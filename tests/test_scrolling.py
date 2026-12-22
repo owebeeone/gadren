@@ -40,7 +40,7 @@ def exercise(root: Path) -> None:
         assert isinstance(value, Series)
         return value
 
-    from PySide6.QtCore import QPoint, Qt, QTimer
+    from PySide6.QtCore import QPoint, Qt
     from PySide6.QtGui import QWheelEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
@@ -110,24 +110,13 @@ def exercise(root: Path) -> None:
                 raise AssertionError("provider did not deliver the expected update")
 
             def launch(label: str) -> None:
-                def choose() -> None:
-                    popup = QApplication.activePopupWidget()
-                    assert isinstance(popup, QMenu)
-                    action = next(
-                        (a for a in popup.actions() if a.text() == label), None
-                    )
-                    if action:
-                        QTest.mouseClick(
-                            popup,
-                            Qt.MouseButton.LeftButton,
-                            Qt.KeyboardModifier.NoModifier,
-                            popup.actionGeometry(action).center(),
-                        )
-                    else:
-                        popup.close()
-
-                QTimer.singleShot(75, choose)
-                desk.host.popup()
+                title = next(v for v in desk.host.views.values() if v.kind == "bar")
+                title.controls["menu"].click()
+                wait_for(lambda: desk.host.overlay_width() == desk.sidebar_width)
+                rail = next(v for v in desk.host.views.values() if v.kind == "rail")
+                action = next(i for i in rail.items.values() if i.label == label and i.action)
+                rail.controls[action.id].click()
+                wait_for(lambda: desk.host.overlay_width() == 0)
 
             table.window().show()
             pump()

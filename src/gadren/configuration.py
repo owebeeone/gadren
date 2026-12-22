@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import shutil
 import sys
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from grip_core import AtomValueTap
+from grip_core import create_atom_value_tap as atom
+from gryth import Keys
 from pyrolyze.desktop import PanelItem as Item
 from PySide6.QtCore import QProcess
 
@@ -31,7 +34,19 @@ def admin_program() -> str | None:
 class ConfigurationPanel:
     catalog: Path
     database: str
-    notice: str = ""
+    keys: InitVar[Keys]
+    notice_tap: AtomValueTap = field(init=False)
+
+    def __post_init__(self, keys: Keys) -> None:
+        self.notice_tap = atom(keys.key(CONFIGURATION + ".notice"), initial="")
+
+    @property
+    def notice(self) -> str:
+        return str(self.notice_tap.get())
+
+    @notice.setter
+    def notice(self, value: str) -> None:
+        self.notice_tap.set(value)
 
     def open_admin(self) -> None:
         program = admin_program()

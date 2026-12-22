@@ -5,8 +5,11 @@ from __future__ import annotations
 import sys
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
+from grip_core import AtomValueTap, GripRegistry
+from grip_core import create_atom_value_tap as atom
+from gryth import Keys as GripKeys
 from gryth import ToolLink
 from pyrolyze.desktop import PanelItem as Item
 
@@ -89,22 +92,199 @@ def inspect_link(
     )
 
 
-@dataclass
+@dataclass(frozen=True)
+class HistoryProgress:
+    indexed: int = 0
+    ready: bool = False
+    fetching: bool = False
+    partial: bool = False
+    system: int = 0
+    cores: int = 0
+    io: int = 0
+    process: int = 0
+    process_pending: bool = False
+    process_failed: int = 0
+    process_progress: tuple[int, int] | None = None
+    track: Track | None = None
+
+
+@dataclass(init=False, eq=False)
 class State:
+    """Tab controller; tracked values live exclusively in its registered atoms."""
+
     source: Live
-    latest: LiveUpdate | None = None
-    revision: int = 0
-    query: str = ""
-    sort: str = "cpu"
-    reverse: bool = True
-    history: View | None = None
-    notice: str = ""
-    revealed: tuple[bytes, ProcessDetails] | None = None
-    loaded: bool = False
-    blocked: bool = False
-    detail_page: int = 0
-    window: int = 60
-    metrics: tuple[str, ...] = ("cpu", "rss")
+    atoms: dict[str, AtomValueTap]
+    worker: HistoryWorker | None = None
+    trend: ProcessTrend | None = None
+
+    def __init__(
+        self,
+        source: Live,
+        latest: LiveUpdate | None = None,
+        window: int = 60,
+        *,
+        keys: GripKeys | None = None,
+    ) -> None:
+        self.source = source
+        # Standalone controllers used without a desktop still have atom values.
+        # Desktop controllers use the existing Binding registry and home.
+        keys = keys or GripKeys(GripRegistry())
+        self.atoms = {
+            "progress": atom(
+                keys.key("gadren.state.progress"), initial=HistoryProgress()
+            ),
+            "drag": atom(keys.key("gadren.state.drag")),
+            "latest": atom(keys.key("gadren.state.latest"), initial=latest),
+            "query": atom(keys.key("gadren.state.query"), initial=""),
+            "sort": atom(keys.key("gadren.state.sort"), initial="cpu"),
+            "reverse": atom(keys.key("gadren.state.reverse"), initial=True),
+            "history": atom(keys.key("gadren.state.history"), initial=None),
+            "notice": atom(keys.key("gadren.state.notice"), initial=""),
+            "revealed": atom(keys.key("gadren.state.revealed"), initial=None),
+            "blocked": atom(keys.key("gadren.state.blocked"), initial=False),
+            "detail_page": atom(keys.key("gadren.state.detail_page"), initial=0),
+            "window": atom(keys.key("gadren.state.window"), initial=window),
+            "metrics": atom(keys.key("gadren.state.metrics"), initial=("cpu", "rss")),
+            "process_identity": atom(
+                keys.key("gadren.state.process_identity"), initial=None
+            ),
+            "target": atom(keys.key("gadren.state.target"), initial=None),
+        }
+
+    def observe_history(self) -> None:
+        """Publish actual worker progress, including changes without a live sample."""
+        timeline, trend = self.source.timeline, self.trend
+        with timeline.lock:
+            values = tuple(value for value in timeline.system.values() if value)
+            identity = self.process_identity
+            entry = timeline.availability.entries.get(identity) if identity else None
+            progress = HistoryProgress(
+                indexed=len(timeline.points),
+                ready=timeline.ready,
+                fetching=timeline.fetching,
+                partial=timeline.skipped,
+                system=len(values),
+                cores=sum(value[4] is not None for value in values),
+                io=sum(value[5] is not None for value in values),
+                process=len(trend.values) if trend else 0,
+                process_pending=trend.pending is not None if trend else False,
+                process_failed=len(trend.failed) if trend else 0,
+                process_progress=trend.progress if trend else None,
+                track=entry.track if entry else None,
+            )
+        self.atoms["progress"].set(progress)
+
+    @property
+    def drag(self) -> tuple[Item, int] | None:
+        return cast("tuple[Item, int] | None", self.atoms["drag"].get())
+
+    @drag.setter
+    def drag(self, value: tuple[Item, int] | None) -> None:
+        self.atoms["drag"].set(value)
+
+    @property
+    def latest(self) -> LiveUpdate | None:
+        return cast("LiveUpdate | None", self.atoms["latest"].get())
+
+    @latest.setter
+    def latest(self, value: LiveUpdate | None) -> None:
+        self.atoms["latest"].set(value)
+
+    @property
+    def query(self) -> str:
+        return cast("str", self.atoms["query"].get())
+
+    @query.setter
+    def query(self, value: str) -> None:
+        self.atoms["query"].set(value)
+
+    @property
+    def sort(self) -> str:
+        return cast("str", self.atoms["sort"].get())
+
+    @sort.setter
+    def sort(self, value: str) -> None:
+        self.atoms["sort"].set(value)
+
+    @property
+    def reverse(self) -> bool:
+        return cast("bool", self.atoms["reverse"].get())
+
+    @reverse.setter
+    def reverse(self, value: bool) -> None:
+        self.atoms["reverse"].set(value)
+
+    @property
+    def history(self) -> View | None:
+        return cast("View | None", self.atoms["history"].get())
+
+    @history.setter
+    def history(self, value: View | None) -> None:
+        self.atoms["history"].set(value)
+
+    @property
+    def notice(self) -> str:
+        return cast("str", self.atoms["notice"].get())
+
+    @notice.setter
+    def notice(self, value: str) -> None:
+        self.atoms["notice"].set(value)
+
+    @property
+    def revealed(self) -> tuple[bytes, ProcessDetails] | None:
+        return cast("tuple[bytes, ProcessDetails] | None", self.atoms["revealed"].get())
+
+    @revealed.setter
+    def revealed(self, value: tuple[bytes, ProcessDetails] | None) -> None:
+        self.atoms["revealed"].set(value)
+
+    @property
+    def blocked(self) -> bool:
+        return cast("bool", self.atoms["blocked"].get())
+
+    @blocked.setter
+    def blocked(self, value: bool) -> None:
+        self.atoms["blocked"].set(value)
+
+    @property
+    def detail_page(self) -> int:
+        return cast("int", self.atoms["detail_page"].get())
+
+    @detail_page.setter
+    def detail_page(self, value: int) -> None:
+        self.atoms["detail_page"].set(value)
+
+    @property
+    def window(self) -> int:
+        return cast("int", self.atoms["window"].get())
+
+    @window.setter
+    def window(self, value: int) -> None:
+        self.atoms["window"].set(value)
+
+    @property
+    def metrics(self) -> tuple[str, ...]:
+        return cast("tuple[str, ...]", self.atoms["metrics"].get())
+
+    @metrics.setter
+    def metrics(self, value: tuple[str, ...]) -> None:
+        self.atoms["metrics"].set(value)
+
+    @property
+    def process_identity(self) -> Identity | None:
+        return cast("Identity | None", self.atoms["process_identity"].get())
+
+    @process_identity.setter
+    def process_identity(self, value: Identity | None) -> None:
+        self.atoms["process_identity"].set(value)
+
+    @property
+    def target(self) -> Point | None:
+        return cast("Point | None", self.atoms["target"].get())
+
+    @target.setter
+    def target(self, value: Point | None) -> None:
+        self.atoms["target"].set(value)
 
     def toggle(self, key: str) -> None:
         if key in self.metrics:
@@ -112,11 +292,6 @@ class State:
                 self.metrics = tuple(k for k in self.metrics if k != key)
         else:
             self.metrics = (*self.metrics, key)
-
-    worker: HistoryWorker | None = None
-    process_identity: Identity | None = None
-    trend: ProcessTrend | None = None
-    target: Point | None = None
 
     @property
     def loading(self) -> bool:
@@ -280,17 +455,7 @@ class State:
 
 
 def _state(tab: Binding) -> State:
-    s = tab.read(tab.keys.key("gadren.panel"))
-    if not s.loaded:
-        s.loaded = True
-        if tab.params.get("version"):
-            s.seek(
-                tab.params["version"],
-                tab.params.get("history_recording"),
-                received=tab.params.get("received"),
-                commit=tab.params.get("commit", ""),
-            )
-    return s
+    return cast("State", tab.read(tab.keys.key("gadren.panel")))
 
 
 def _header(s: State) -> tuple[View | None, list[Item]]:

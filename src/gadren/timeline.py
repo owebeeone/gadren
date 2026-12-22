@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    CancelledError,
+    Future,
+    ThreadPoolExecutor,
+    wait,
+)
+from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -15,18 +23,37 @@ from .availability import Availability, Track
 from .backfill import Backfill
 from .catalog_index import directory
 from .history import READ_ERRORS, position
-from .records import HistoryRows
-from .store import Reader, View, _entries, core_values, io_values
+from .model import SystemIO
+from .records import HistoryRows, _properties
+from .store import Reader, View, _entries, io_values
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     from pathlib import Path
     from threading import Event
 
     from ._types import Check, Fields, Point, SearchResult, SeekPoint, SystemValues
     from .backfill import Identity
     from .live import Live
-    from .model import SystemIO
+
+
+def _process_start(view: View, identity: Identity) -> float:
+    """Earliest possible local receipt, rounded down to keep boundary samples."""
+    boot, _, birth = identity
+    if (
+        sys.platform != "win32"
+        or view.machine.host
+        or not boot.isdecimal()
+        or len(boot) > 10
+        or not view.sample
+    ):
+        return float("-inf")
+    # Only local Windows capture uses FILETIME ticks on the receipt clock.
+    # boot_id rounds Unix seconds, so allow the preceding whole second.
+    start = birth // 10_000_000 - 11_644_473_600
+    if int(boot) - 1 <= start <= view.sample.wall // 10**9 and start <= view.received:
+        return start
+    return float("-inf")
 
 
 def counters(io: SystemIO, clock: int, epoch: str) -> Fields:
@@ -48,7 +75,9 @@ def positions(
         if run.machine.host != host:
             continue
         try:
-            with Reader(root, run.name) as reader:
+            # Old bucket mappings belong to this finite index pass, not to
+            # the long-lived recorder's shared native connection.
+            with Reader(root, run.name, isolated=True) as reader:
 
                 def check() -> None:
                     if stop.is_set():
@@ -69,18 +98,102 @@ def system_values(
     requested: Iterable[Point],
     stop: Event,
     publish: Callable[[dict[Point, SystemValues]], None],
+    *,
+    cores: bool = True,
+    io: bool = True,
+    workers: int = 4,
 ) -> dict[Point, SystemValues]:
-    """Read published system fields only, reusing the handle for each bucket."""
+    """Project requested metrics with at most four independent native readers.
+
+    Native reads release the GIL but serialize on their connection. Each task
+    owns its reader; only this coordinator calls the progress callback.
+    """
+    runs: dict[str, list[Point]] = {}
+    for point in requested:
+        runs.setdefault(point[1], []).append(point)
+    workers = max(1, min(4, workers))
+
+    def chunks() -> Iterator[list[Point]]:
+        for points in runs.values():
+            # Reopening a native child recaptures its retained history. Split
+            # large recordings across the readers, rather than repeatedly
+            # reopening that history for many tiny batches.
+            size = max(128, (len(points) + workers - 1) // workers)
+            for start in range(0, len(points), size):
+                yield points[start : start + size]
+
+    jobs = chunks()
+    batches: SimpleQueue[dict[Point, SystemValues]] = SimpleQueue()
+    values: dict[Point, SystemValues] = {}
+    last = time.monotonic()
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="gadren-system-reader"
+    ) as pool:
+        pending: set[Future[dict[Point, SystemValues]]] = set()
+
+        def submit() -> None:
+            if not stop.is_set() and (chunk := next(jobs, None)) is not None:
+                pending.add(
+                    pool.submit(
+                        _system_chunk,
+                        root,
+                        chunk,
+                        stop,
+                        batches.put,
+                        cores=cores,
+                        io=io,
+                    )
+                )
+
+        for _ in range(workers):
+            submit()
+        while pending:
+            if stop.is_set():
+                for future in pending:
+                    future.cancel()
+                return {}
+            completed, _ = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
+            for future in completed:
+                pending.remove(future)
+                values.update(future.result())
+                submit()
+            while True:
+                try:
+                    values.update(batches.get_nowait())
+                except Empty:
+                    break
+            if stop.is_set():
+                return {}
+            if values and time.monotonic() - last >= 0.25:
+                publish(values)
+                values = {}
+                last = time.monotonic()
+    return {} if stop.is_set() else values
+
+
+def _system_chunk(
+    root: Path,
+    requested: list[Point],
+    stop: Event,
+    publish: Callable[[dict[Point, SystemValues]], None],
+    *,
+    cores: bool,
+    io: bool,
+) -> dict[Point, SystemValues]:
+    """Own an independent native reader for one bounded history chunk."""
     runs: dict[str, list[Point]] = {}
     for point in requested:
         runs.setdefault(point[1], []).append(point)
     values: dict[Point, SystemValues] = {}
     last = time.monotonic()
+    fields: tuple[str, ...] = ("received", "cpu", "total", "available", "gap")
+    if io:
+        fields += ("clock", "epoch", *SystemIO.__struct_fields__)
     for name, points in runs.items():
         if stop.is_set():
             break
         try:
-            with Reader(root, name) as reader:
+            with Reader(root, name, isolated=True) as reader:
                 head = reader.h.snapshot(committed=True)
                 state = reader.state_at(head)
                 entries = _entries(head, state)
@@ -105,20 +218,28 @@ def system_values(
                         fixed, key = child.at(change), bucket.sample
                     else:
                         fixed, key, _ = reader._snapshot(head, state, version)
-                    record = fixed.record(key)
-                    sample = record["properties"]
+                    instance = fixed.get_instance(key)
+                    sample = _properties(instance, fields)
                     if sample["received"] == stamp:
+                        per_core = None
+                        if cores:
+                            per_core = tuple(
+                                instance.get_keyed_property(
+                                    "cpu_per_core", k.value
+                                ).value
+                                for k in instance.get_property_keys("cpu_per_core")
+                            )
                         values[point] = (
                             sample["cpu"],
                             sample["total"],
                             sample["available"],
                             sample["gap"],
-                            core_values(record),
+                            per_core,
                             counters(
-                                io_values(sample),
-                                int(sample["clock"]["$bigint"]),
-                                sample["epoch"],
-                            ),
+                                io_values(sample), int(sample["clock"]), sample["epoch"]
+                            )
+                            if io
+                            else None,
                         )
                     # Publish partial results at most four times per second.
                     if time.monotonic() - last >= 0.25 and values:
@@ -273,9 +394,13 @@ class Timeline:
             self.skipped, self.ready = skipped, True
         self.refresh()
 
-    def _range(self, end: Point, seconds: int) -> list[Point]:
+    def _range(
+        self, end: Point, seconds: int, earliest: float = float("-inf")
+    ) -> list[Point]:
         """Slice retained history by elapsed time while holding the timeline lock."""
-        start = bisect_left(self.points, (end[0] - seconds,)) if seconds else 0
+        if seconds:
+            earliest = max(earliest, end[0] - seconds)
+        start = bisect_left(self.points, (earliest,))
         points = self.points[start : bisect_right(self.points, end)]
         if self.ages:
             now = time.time()
@@ -286,17 +411,20 @@ class Timeline:
             ]
         return points
 
-    def process_points(self, view: View, seconds: int) -> list[Point]:
+    def process_points(
+        self, view: View, seconds: int, identity: Identity
+    ) -> list[Point]:
         end = position(view)
+        start = _process_start(view, identity)
         with self.lock:
             if self.ready:
-                points = self._range(end, seconds)
+                points = self._range(end, seconds, start)
                 return points if points and points[-1] == end else [end]
         # Until indexing completes, retain the local preview ending at the slider.
         return [
             (stamp, view.recording, version)
             for version, stamp, *_ in view.trend
-            if not seconds or stamp >= end[0] - seconds
+            if stamp >= start and (not seconds or stamp >= end[0] - seconds)
         ] or [end]
 
     def window(
@@ -343,7 +471,7 @@ class Timeline:
                 self.fetching = True
                 threading.Thread(
                     target=self._fetch,
-                    args=(missing, self.stop),
+                    args=(missing, self.stop, cores, io),
                     name="gadren-system-history",
                     daemon=True,
                 ).start()
@@ -372,28 +500,43 @@ class Timeline:
                 status = "Partial history"
             return rows, status, progress
 
-    def _fetch(self, missing: list[Point], stop: Event) -> None:
+    def _fetch(self, missing: list[Point], stop: Event, cores: bool, io: bool) -> None:
         def publish(batch: dict[Point, SystemValues]) -> None:
             with self.lock:
-                if stop.is_set():
+                if stop.is_set() or self.stop is not stop:
                     return
-                self.system.update(batch)
+                for point, values in batch.items():
+                    prior = self.system.get(point)
+                    if prior:
+                        values = (
+                            *values[:4],
+                            values[4] if values[4] is not None else prior[4],
+                            values[5] if values[5] is not None else prior[5],
+                        )
+                    self.system[point] = values
             self.refresh()
 
         try:
-            values = system_values(self.root, missing, stop, publish)
+            values = system_values(
+                self.root, missing, stop, publish, cores=cores, io=io
+            )
+            publish(values)
         except Exception:  # noqa: BLE001 - let the graph report incomplete history
             values = {}
         with self.lock:
-            if stop.is_set():
+            if stop.is_set() or self.stop is not stop:
                 return
             for p in missing:
-                if p in values:
-                    self.system[p] = values[p]
-                elif p not in self.system:
+                if p not in self.system:
                     self.system[p] = None
-                elif (data := self.system[p]) and data[4] is None:
-                    self.system[p] = (*data[:4], (), {})
+                elif (data := self.system[p]) and (
+                    (cores and data[4] is None) or (io and data[5] is None)
+                ):
+                    self.system[p] = (
+                        *data[:4],
+                        () if cores and data[4] is None else data[4],
+                        {} if io and data[5] is None else data[5],
+                    )
                     self.skipped = True
             self.fetching = False
         self.refresh()
@@ -405,7 +548,9 @@ class Timeline:
                 index = bisect_left(self.points, position(selected))
                 return Track(((index, index),))
             track = (
-                self.availability.get(identity, self.points)
+                self.availability.get(
+                    identity, self.points, _process_start(selected, identity)
+                )
                 if self.ready
                 else Track(pending=True)
             )
