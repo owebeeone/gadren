@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from grip_pyrolyze import use_grip
+from gryth_pyrolyze import TAB
 from pyrolyze.api import pyrolyze
 from pyrolyze.api import use_grip as use_store
 from pyrolyze.motion import Motion
@@ -50,8 +51,9 @@ def content(
 
 @pyrolyze
 def TaskPanel(
-    tab: Binding, form: Callable[[Binding], list[Item]] | None, signal: str
+    form: Callable[[Binding], list[Item]] | None, signal: str
 ) -> None:
+    tab = use_grip(TAB)
     # Follow the same arrangement as WorkbenchView, including split panes.
     # Hidden tabs keep receiving samples, but need no frame subscription.
     layout: object = use_store(tab.desk.workbench._presentation_ref())
@@ -110,37 +112,37 @@ def ScrollForm(owner: Page, body: list[Item], a: Appearance, gap: int) -> None:
 
 
 @pyrolyze
-def ProcessList(tab: Binding) -> None:
-    TaskPanel(tab, process_form, "gadren.frame")
+def ProcessList() -> None:
+    TaskPanel(process_form, "gadren.frame")
 
 
 @pyrolyze
-def ProcessInspector(tab: Binding) -> None:
-    TaskPanel(tab, inspector_form, "gadren.frame")
+def ProcessInspector() -> None:
+    TaskPanel(inspector_form, "gadren.frame")
 
 
 @pyrolyze
-def Configuration(tab: Binding) -> None:
-    TaskPanel(tab, configuration_form, CONFIGURATION + ".notice")
+def Configuration() -> None:
+    TaskPanel(configuration_form, CONFIGURATION + ".notice")
 
 
 @pyrolyze
-def Launcher(tab: Binding) -> None:
-    TaskPanel(tab, launcher_form, "gadren.directory")
+def Launcher() -> None:
+    TaskPanel(launcher_form, "gadren.directory")
 
 
 @pyrolyze
-def Machines(tab: Binding) -> None:
-    TaskPanel(tab, machines_form, "gadren.directory")
+def Machines() -> None:
+    TaskPanel(machines_form, "gadren.directory")
 
 
 @pyrolyze
-def SystemGraph(tab: Binding) -> None:
-    TaskPanel(tab, None, "gadren.frame")
+def SystemGraph() -> None:
+    TaskPanel(None, "gadren.frame")
 
 
 @pyrolyze
-def Assistance(tab: Binding) -> None:
+def Assistance() -> None:
     from .assistance import FRAME, form
 
-    TaskPanel(tab, form, FRAME)
+    TaskPanel(form, FRAME)
