@@ -416,14 +416,9 @@ def mounted(
 ) -> Iterator[tuple[TaskDesktop, Any, Live]]:
     source = Live(root, name)
     sources = Sources(source, view_only)
-    desk = TaskDesktop(
-        backend="qt6",
-        layout="main",
-        navigation=Navigation("Gadren", menu_only=True, overlay=True),
-        lazy_panes={
-            "compare": lambda layout: PaneGroup((layout, "compare"), weights=(1, 1))
-        },
-    )
+    desk = TaskDesktop(backend="qt6", layout="main")
+    desk.configure_navigation(Navigation("Gadren", menu_only=True, overlay=True))
+    desk.pane("compare", expand=lambda layout: PaneGroup((layout, "compare"), weights=(1, 1)))
     try:
         if preferences is not None:
             desk.load_preferences(preferences)
