@@ -416,7 +416,8 @@ def mounted(
 ) -> Iterator[tuple[TaskDesktop, Any, Live]]:
     source = Live(root, name)
     sources = Sources(source, view_only)
-    desk = TaskDesktop(backend="qt6", layout="main")
+    desk = TaskDesktop(backend="qt6")
+    desk.configure_layout("main")
     desk.configure_navigation(Navigation("Gadren", menu_only=True, overlay=True))
     desk.pane("compare", expand=lambda layout: PaneGroup((layout, "compare"), weights=(1, 1)))
     try:

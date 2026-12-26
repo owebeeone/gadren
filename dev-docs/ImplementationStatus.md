@@ -296,7 +296,9 @@ from gryth_pyrolyze.components import settings_plugin
 from pyrolyze import active_runtime_mode
 
 print(active_runtime_mode())
-desk = Desktop(backend="qt6", layout="main", navigation=Navigation("Check", menu_only=True))
+desk = Desktop(backend="qt6")
+desk.configure_layout("main")
+desk.configure_navigation(Navigation("Check", menu_only=True))
 desk.add(settings_plugin)
 try:
     desk.open(ToolLink("gryth.settings"))
